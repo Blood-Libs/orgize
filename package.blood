@@ -1,0 +1,9 @@
+/// `orgize`: pure Blood Emacs Org-mode AST parser, timestamps, tables, drawers,
+/// Babel source blocks, and HTML / Org / JSON exporters.
+Package {
+    name: "orgize"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

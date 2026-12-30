@@ -1,0 +1,1607 @@
+/// Org-mode block element parser (blocks, drawers, tables, nested lists, rules, footnotes, LaTeX, keywords, paragraphs).
+namespace orgize
+
+/// A single line slice tracked by byte offsets inside the input string.
+@derive(Copy, Eq, Show)
+pub struct LineSpan {
+    /// Start byte offset of the line.
+    pub start: u64,
+    /// End byte offset excluding `\r\n` / `\n` / `\r`.
+    pub text_end: u64,
+    /// Start byte offset of the next line (including line ending).
+    pub next_start: u64,
+}
+
+/// Splits `s` into a flat vector of zero-copy line offset spans (handling `\n`, `\r\n`, and lone `\r`).
+pub fn split_line_spans(s: str) -> Vec<LineSpan> {
+    let out: Vec<LineSpan> = []
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        while i < n && s.byte(i) != '\n' && s.byte(i) != '\r' {
+            i += 1u64
+        }
+        let text_end: u64 = i
+        if i < n {
+            if s.byte(i) == '\r' {
+                i += 1u64
+                if i < n && s.byte(i) == '\n' {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        out.push(LineSpan { start, text_end, next_start: i })
+    }
+    out
+}
+
+/// Returns the borrowed line text without trailing CR/LF.
+@inline
+pub fn line_text(s: str, ls: LineSpan) -> view str {
+    s[ls.start..ls.text_end]
+}
+
+/// Returns the number of leading horizontal whitespace bytes (` ` or `\t`) on `line`.
+@inline
+pub fn count_indent(line: str) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1u64
+    }
+    i
+}
+
+/// Returns `true` if `line` contains only spaces and tabs (or is empty).
+@inline
+pub fn is_blank_line(line: str) -> bool {
+    count_indent(line) == line.len()
+}
+
+/// Returns `true` if `line` is a headline line (1+ `*` at column 0 followed immediately by `' '`).
+@inline
+pub fn is_headline_line(line: str) -> bool {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n && line.byte(i) == '*' {
+        i += 1u64
+    }
+    i > 0u64 && i < n && line.byte(i) == ' '
+}
+
+/// Parsed raw `#+KEY[opt]: value` line.
+pub struct ParsedKeywordLine {
+    pub key: str,
+    pub optional: Option<str>,
+    pub value: str,
+}
+
+/// Attempts to parse a `#+KEY: VALUE` or `#+KEY[OPT]: VALUE` line (with optional leading spaces).
+pub fn parse_keyword_line(line: str) -> Option<ParsedKeywordLine> {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind + 3u64 > n || line.byte(ind) != '#' || line.byte(ind + 1u64) != '+' {
+        return .None
+    }
+    let key_start: u64 = ind + 2u64
+    if key_start >= n || std.text.is_ascii_space(line.byte(key_start)) {
+        return .None
+    }
+    // Check `CAPTION[opt]:` / `RESULTS[opt]:` dual-keyword syntax
+    let i: u64 = key_start
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b == ':' || b == '[' || std.text.is_ascii_space(b) {
+            break
+        }
+        i += 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    if line.byte(i) == '[' {
+        let k_name: view str = line[key_start..i]
+        if std.text.eq_ignore_ascii_case(k_name, "CAPTION")
+            || std.text.eq_ignore_ascii_case(k_name, "RESULTS")
+        {
+            let opt_start: u64 = i + 1u64
+            let j: u64 = opt_start
+            while j < n && line.byte(j) != ']' {
+                j += 1u64
+            }
+            if j + 1u64 < n && line.byte(j) == ']' && line.byte(j + 1u64) == ':' {
+                let val_raw: view str = line[(j + 2u64)..n]
+                return .Some(ParsedKeywordLine {
+                    key: k_name.to_owned(),
+                    optional: .Some(line[opt_start..j].clone()),
+                    value: std.text.trim_view(val_raw).to_owned(),
+                })
+            }
+        }
+        // Otherwise treat `[...]` as part of the key up to `:`
+        while i < n && line.byte(i) != ':' && !std.text.is_ascii_space(line.byte(i)) {
+            i += 1u64
+        }
+    }
+    if i >= n || line.byte(i) != ':' {
+        return .None
+    }
+    // Consume consecutive colons like `#+::` (last colon is delimiter)
+    let last_colon: u64 = i
+    while last_colon + 1u64 < n && line.byte(last_colon + 1u64) == ':' {
+        last_colon += 1u64
+    }
+    if last_colon == key_start {
+        return .None
+    }
+    let key: str = line[key_start..last_colon].clone()
+    let val_raw: view str = line[(last_colon + 1u64)..n]
+    .Some(ParsedKeywordLine {
+        key,
+        optional: .None,
+        value: std.text.trim_view(val_raw).to_owned(),
+    })
+}
+
+/// Parses a single `:PROPERTIES:` node property line (`:KEY: VALUE` or `:KEY+: VALUE`).
+pub fn parse_node_property_line(line: str) -> Option<Property> {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind + 3u64 > n || line.byte(ind) != ':' {
+        return .None
+    }
+    // Scan token up to first space/tab
+    let tok_start: u64 = ind + 1u64
+    let i: u64 = tok_start
+    while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' {
+        i += 1u64
+    }
+    // Must end with `:` and have at least one key char before `:`
+    if i <= tok_start + 1u64 || line.byte(i - 1u64) != ':' {
+        return .None
+    }
+    let key_end: u64 = i - 1u64
+    // Must NOT be `:END:` (which has no trailing value separated by whitespace unless malformed)
+    let raw_key: view str = line[tok_start..key_end]
+    if std.text.eq_ignore_ascii_case(raw_key, "END") && count_indent(line[i..n]) == (n - i) {
+        return .None
+    }
+    let append: bool = false
+    let clean_key_end: u64 = key_end
+    if clean_key_end > tok_start && line.byte(clean_key_end - 1u64) == '+' {
+        append = true
+        clean_key_end -= 1u64
+    }
+    if clean_key_end == tok_start {
+        return .None
+    }
+    // Either `:KEY:` alone (empty value) or `:KEY:   value` (must have >=1 whitespace if non-empty)
+    let val_start: u64 = i
+    if val_start < n {
+        if line.byte(val_start) != ' ' && line.byte(val_start) != '\t' {
+            return .None
+        }
+        while val_start < n && (line.byte(val_start) == ' ' || line.byte(val_start) == '\t') {
+            val_start += 1u64
+        }
+    }
+    let value: str = std.text.trim_end_view(line[val_start..n]).to_owned()
+    .Some(Property {
+        key: line[tok_start..clean_key_end].clone(),
+        value,
+        append,
+    })
+}
+
+/// Checks if `line` is `:DRAWERNAME:` (opening a drawer), returning `DRAWERNAME`.
+pub fn parse_drawer_begin_line(line: str) -> Option<str> {
+    let ind: u64 = count_indent(line)
+    let trimmed: view str = std.text.trim_end_view(line[ind..line.len()])
+    let n: u64 = trimmed.len()
+    if n < 3u64 || trimmed.byte(0u64) != ':' || trimmed.byte(n - 1u64) != ':' {
+        return .None
+    }
+    let i: u64 = 1u64
+    while i < n - 1u64 {
+        let b: u8 = trimmed.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(line[(ind + 1u64)..(ind + n - 1u64)].clone())
+}
+
+/// Checks if `line` is `:END:` (case-insensitive, optional surrounding horizontal whitespace).
+pub fn is_drawer_end_line(line: str) -> bool {
+    let trimmed: view str = std.text.trim_view(line)
+    std.text.eq_ignore_ascii_case(trimmed, ":END:")
+}
+
+/// Attempts to parse a `:PROPERTIES: ... :END:` drawer starting at `lines[idx]`.
+/// Returns `(properties, next_line_idx)` if valid and closed by `:END:`.
+pub fn try_parse_property_drawer(
+    s: str,
+    lines: [LineSpan],
+    idx: u64,
+    end_idx: u64,
+) -> Option<(Vec<Property>, u64)> {
+    if idx >= end_idx {
+        return .None
+    }
+    let first: view str = line_text(s, lines[idx])
+    let .Some(dname) = parse_drawer_begin_line(first) else {
+        return .None
+    }
+    if !std.text.eq_ignore_ascii_case(dname, "PROPERTIES") {
+        return .None
+    }
+    let props: Vec<Property> = []
+    let cur: u64 = idx + 1u64
+    while cur < end_idx {
+        let ln: view str = line_text(s, lines[cur])
+        if is_drawer_end_line(ln) {
+            return .Some((props, cur + 1u64))
+        }
+        let .Some(prop) = parse_node_property_line(ln) else {
+            return .None
+        }
+        props.push(move prop)
+        cur += 1u64
+    }
+    .None
+}
+
+/// Checks if `line` is a horizontal rule (`-----`, 5+ hyphens with optional spaces).
+priv fn is_rule_line(line: str) -> bool {
+    let trimmed: view str = std.text.trim_view(line)
+    if trimmed.len() < 5u64 {
+        return false
+    }
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) != '-' {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if `line` is a comment line (`#` followed by space/tab or EOL, NOT `#+`).
+priv fn is_comment_line(line: str) -> bool {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind >= n || line.byte(ind) != '#' {
+        return false
+    }
+    if ind + 1u64 == n {
+        return true
+    }
+    let next: u8 = line.byte(ind + 1u64)
+    next == ' ' || next == '\t'
+}
+
+/// Checks if `line` is a fixed-width line (`:` followed by space/tab or EOL).
+priv fn is_fixed_width_line(line: str) -> bool {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind >= n || line.byte(ind) != ':' {
+        return false
+    }
+    if ind + 1u64 == n {
+        return true
+    }
+    let next: u8 = line.byte(ind + 1u64)
+    next == ' ' || next == '\t'
+}
+
+/// Checks if `line` is a pipe table line (trimmed start is `|`).
+priv fn is_pipe_table_line(line: str) -> bool {
+    let ind: u64 = count_indent(line)
+    ind < line.len() && line.byte(ind) == '|'
+}
+
+/// Checks if `line` starts a `table.el` ASCII table (`+-` followed only by `+` and `-`).
+priv fn is_table_el_start_line(line: str) -> bool {
+    let trimmed: view str = std.text.trim_view(line)
+    if trimmed.len() < 2u64 || trimmed.byte(0u64) != '+' || trimmed.byte(1u64) != '-' {
+        return false
+    }
+    for i in 2u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b != '+' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if `line` starts a footnote definition `[fn:label]` (at column 0, label `[A-Za-z0-9_-]+`).
+/// Returns `(label, rest_of_line)` if matched.
+priv fn parse_fn_def_header(line: str) -> Option<(str, str)> {
+    let n: u64 = line.len()
+    if n < 6u64 || !std.text.matches_at(line, 0u64, "[fn:") {
+        return .None
+    }
+    let i: u64 = 4u64
+    while i < n {
+        let b: u8 = line.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == 4u64 || i >= n || line.byte(i) != ']' {
+        return .None
+    }
+    let label: str = line[4u64..i].clone()
+    let rest: str = std.text.trim_start_view(line[(i + 1u64)..n]).to_owned()
+    .Some((label, rest))
+}
+
+/// Parsed `#+BEGIN_<NAME> [rest]` header.
+priv struct BlockBeginHeader {
+    name: str,
+    rest: str,
+}
+
+/// Parses `#+BEGIN_<NAME> ...` (case-insensitive).
+priv fn parse_block_begin_line(line: str) -> Option<BlockBeginHeader> {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind + 9u64 > n {
+        return .None
+    }
+    if !std.text.eq_ignore_ascii_case(line[ind..(ind + 8u64)], "#+BEGIN_") {
+        return .None
+    }
+    let name_start: u64 = ind + 8u64
+    let i: u64 = name_start
+    while i < n && !std.text.is_ascii_space(line.byte(i)) {
+        i += 1u64
+    }
+    if i == name_start {
+        return .None
+    }
+    let name: str = line[name_start..i].clone()
+    let rest: str = std.text.trim_view(line[i..n]).to_owned()
+    .Some(BlockBeginHeader { name, rest })
+}
+
+/// Checks if `line` is `#+END_<NAME>` (case-insensitive match against `expected_name`).
+priv fn is_block_end_line(line: str, expected_name: str) -> bool {
+    let trimmed: view str = std.text.trim_view(line)
+    let n: u64 = trimmed.len()
+    if n < 6u64 + expected_name.len() {
+        return false
+    }
+    if !std.text.eq_ignore_ascii_case(trimmed[0u64..6u64], "#+END_") {
+        return false
+    }
+    let tail: view str = trimmed[6u64..n]
+    std.text.eq_ignore_ascii_case(tail, expected_name)
+}
+
+/// Parses `#+BEGIN: <name> [args]` (dynamic block begin).
+priv fn parse_dyn_block_begin_line(line: str) -> Option<(str, Option<str>)> {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind + 10u64 > n {
+        return .None
+    }
+    if !std.text.eq_ignore_ascii_case(line[ind..(ind + 8u64)], "#+BEGIN:") {
+        return .None
+    }
+    let p: u64 = ind + 8u64
+    if p >= n || (line.byte(p) != ' ' && line.byte(p) != '\t') {
+        return .None
+    }
+    while p < n && (line.byte(p) == ' ' || line.byte(p) == '\t') {
+        p += 1u64
+    }
+    let name_start: u64 = p
+    while p < n && std.text.is_ascii_alpha(line.byte(p)) {
+        p += 1u64
+    }
+    if p == name_start {
+        return .None
+    }
+    let name: str = line[name_start..p].clone()
+    let args_v: view str = std.text.trim_view(line[p..n])
+    let args: Option<str> = if args_v.is_empty() { .None } else { .Some(args_v.to_owned()) }
+    .Some((name, args))
+}
+
+/// Checks if `line` is `#+END:` (case-insensitive).
+priv fn is_dyn_block_end_line(line: str) -> bool {
+    let trimmed: view str = std.text.trim_view(line)
+    std.text.eq_ignore_ascii_case(trimmed, "#+END:")
+}
+
+/// Parses a `#+BEGIN_SRC` header argument tail into `(language, switches, parameters)`.
+priv fn parse_src_header_args(rest: str) -> (Option<str>, Option<str>, Option<str>) {
+    let trimmed: view str = std.text.trim_view(rest)
+    if trimmed.is_empty() {
+        return (.None, .None, .None)
+    }
+    let n: u64 = trimmed.len()
+    let i: u64 = 0u64
+    // Language is the first non-whitespace token (unless it starts with `:`, which indicates header args without lang)
+    let language: Option<str> = .None
+    if trimmed.byte(0u64) != ':' {
+        while i < n && !std.text.is_ascii_space(trimmed.byte(i)) {
+            i += 1u64
+        }
+        language = .Some(trimmed[0u64..i].clone())
+        while i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t') {
+            i += 1u64
+        }
+    }
+
+    // Parse optional switches (`-n [num]`, `-l "..."`, `-r`, `+n`, `-i`, etc.)
+    let sw_start: u64 = i
+    let sw_end: u64 = i
+    while i < n {
+        let b: u8 = trimmed.byte(i)
+        if (b == '-' || b == '+') && i + 1u64 < n && std.text.is_ascii_alpha(trimmed.byte(i + 1u64)) {
+            let tok_start: u64 = i
+            i += 1u64
+            while i < n && std.text.is_ascii_alpha(trimmed.byte(i)) {
+                i += 1u64
+            }
+            let sw_tok: view str = trimmed[tok_start..i]
+            if (sw_tok == "-n" || sw_tok == "-l" || sw_tok == "+n") && i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t') {
+                let save_i: u64 = i
+                while i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t') {
+                    i += 1u64
+                }
+                if i < n && trimmed.byte(i) != '-' && trimmed.byte(i) != '+' && trimmed.byte(i) != ':' {
+                    if trimmed.byte(i) == '"' {
+                        i += 1u64
+                        while i < n && trimmed.byte(i) != '"' {
+                            i += 1u64
+                        }
+                        if i < n {
+                            i += 1u64
+                        }
+                    } else {
+                        while i < n && !std.text.is_ascii_space(trimmed.byte(i)) {
+                            i += 1u64
+                        }
+                    }
+                } else {
+                    i = save_i
+                }
+            }
+            sw_end = i
+            while i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t') {
+                i += 1u64
+            }
+        } else {
+            break
+        }
+    }
+
+    let switches: Option<str> = if sw_end > sw_start {
+        .Some(trimmed[sw_start..sw_end].clone())
+    } else {
+        .None
+    }
+
+    let params_v: view str = std.text.trim_view(trimmed[i..n])
+    let parameters: Option<str> = if params_v.is_empty() {
+        .None
+    } else {
+        .Some(params_v.to_owned())
+    }
+    (language, switches, parameters)
+}
+
+/// Unescapes Org comma-quoted lines inside `SRC`/`EXAMPLE`/`EXPORT` blocks:
+/// strips one leading `,` when followed by `*`, `#+`, `,*`, or `,#+` (optionally after indentation).
+pub fn unescape_org_block_line(line: str) -> str {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind < n && line.byte(ind) == ',' {
+        // Count consecutive commas before `*` or `#+`
+        let j: u64 = ind
+        while j < n && line.byte(j) == ',' {
+            j += 1u64
+        }
+        let is_escaped: bool = (j < n && line.byte(j) == '*')
+            || (j + 1u64 < n && line.byte(j) == '#' && line.byte(j + 1u64) == '+')
+        if is_escaped {
+            let b: std.text.Builder = std.text.Builder.with_capacity(n - 1u64)
+            if ind > 0u64 {
+                b.push_str(line[0u64..ind])
+            }
+            b.push_str(line[(ind + 1u64)..n])
+            return b.finish()
+        }
+    }
+    line.clone()
+}
+
+/// Checks if `line` starts a LaTeX environment `\begin{NAME}` (NAME = `[A-Za-z0-9*]+`).
+/// Returns `(env_name, end_of_begin_tag_col)` if matched.
+priv fn parse_latex_env_begin(line: str) -> Option<(str, u64)> {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind + 9u64 > n || !std.text.matches_at(line, ind, "\\begin{") {
+        return .None
+    }
+    let name_start: u64 = ind + 7u64
+    let i: u64 = name_start
+    while i < n {
+        let b: u8 = line.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '*' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == name_start || i >= n || line.byte(i) != '}' {
+        return .None
+    }
+    .Some((line[name_start..i].clone(), i + 1u64))
+}
+
+/// Checks if `line` ends a LaTeX environment `\end{name}` (trimmed).
+priv fn is_latex_env_end(line: str, name: str) -> bool {
+    let trimmed: view str = std.text.trim_view(line)
+    let expected: str = "\\end{${name}}"
+    trimmed == expected
+}
+
+/// Parsed list item bullet prefix on a line.
+priv struct BulletInfo {
+    indent: u64,
+    bullet: str,
+    ordered: bool,
+    rest_start: u64,
+}
+
+/// Checks if `line` begins a list item (`-`, `+`, `*` with indent>0, `1.`, `1)`).
+priv fn parse_list_bullet(line: str) -> Option<BulletInfo> {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind >= n {
+        return .None
+    }
+    let b0: u8 = line.byte(ind)
+    // Unordered bullets: `-`, `+`, or `*` (only when indented!)
+    if b0 == '-' || b0 == '+' || (b0 == '*' && ind > 0u64) {
+        if ind + 1u64 == n {
+            return .Some(BulletInfo {
+                indent: ind,
+                bullet: line[ind..(ind + 1u64)].clone(),
+                ordered: false,
+                rest_start: n,
+            })
+        }
+        let b1: u8 = line.byte(ind + 1u64)
+        if b1 == ' ' || b1 == '\t' {
+            let rest: u64 = ind + 1u64
+            while rest < n && (line.byte(rest) == ' ' || line.byte(rest) == '\t') {
+                rest += 1u64
+            }
+            return .Some(BulletInfo {
+                indent: ind,
+                bullet: line[ind..(ind + 1u64)].clone(),
+                ordered: false,
+                rest_start: rest,
+            })
+        }
+        return .None
+    }
+
+    // Ordered bullets: `<digits>.` or `<digits>)`
+    if std.text.is_ascii_digit(b0) {
+        let i: u64 = ind
+        while i < n && std.text.is_ascii_digit(line.byte(i)) {
+            i += 1u64
+        }
+        if i < n && (line.byte(i) == '.' || line.byte(i) == ')') {
+            let after_mark: u64 = i + 1u64
+            if after_mark == n {
+                return .Some(BulletInfo {
+                    indent: ind,
+                    bullet: line[ind..after_mark].clone(),
+                    ordered: true,
+                    rest_start: n,
+                })
+            }
+            let next_b: u8 = line.byte(after_mark)
+            if next_b == ' ' || next_b == '\t' {
+                let rest: u64 = after_mark
+                while rest < n && (line.byte(rest) == ' ' || line.byte(rest) == '\t') {
+                    rest += 1u64
+                }
+                return .Some(BulletInfo {
+                    indent: ind,
+                    bullet: line[ind..after_mark].clone(),
+                    ordered: true,
+                    rest_start: rest,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Parses block elements from `lines[start_idx..end_idx]`, returning allocated block IDs.
+pub fn parse_blocks_range(
+    mut doc: Document,
+    s: str,
+    lines: [LineSpan],
+    start_idx: u64,
+    end_idx: u64,
+    depth: u64,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let idx: u64 = start_idx
+    while idx < end_idx {
+        // Skip blank lines between blocks
+        let ln: view str = line_text(s, lines[idx])
+        if is_blank_line(ln) {
+            idx += 1u64
+            continue
+        }
+
+        // Collect affiliated keywords immediately preceding an element (only if followed by non-blank line)
+        let aff_start: u64 = idx
+        let affiliated: Vec<AffiliatedKeyword> = []
+        while idx < end_idx {
+            let cur_ln: view str = line_text(s, lines[idx])
+            let .Some(kw) = parse_keyword_line(cur_ln) else {
+                break
+            }
+            if !doc.config.is_affiliated_keyword(kw.key) {
+                break
+            }
+            // Affiliated keyword cannot be at EOF or followed by a blank line
+            if idx + 1u64 >= end_idx || is_blank_line(line_text(s, lines[idx + 1u64])) {
+                // Rewind: these are plain standalone keywords, not affiliated!
+                affiliated.clear()
+                idx = aff_start
+                break
+            }
+            affiliated.push(AffiliatedKeyword {
+                key: kw.key,
+                optional: kw.optional,
+                value: kw.value,
+            })
+            idx += 1u64
+        }
+
+        let elem_span_start: u64 = lines[aff_start].start
+
+        // Try structured block elements at `idx`
+        if try_parse_structured_block(
+            mut doc,
+            s,
+            lines,
+            idx,
+            end_idx,
+            affiliated.clone(),
+            elem_span_start,
+            depth,
+        ) is .Some((bid, next_idx)) {
+            out.push(bid)
+            idx = next_idx
+            continue
+        }
+
+        // Fallback: paragraph consuming lines until blank line or next structured block
+        let (p_bid, next_idx) = parse_paragraph(
+            mut doc,
+            s,
+            lines,
+            idx,
+            end_idx,
+            affiliated,
+            elem_span_start,
+            depth,
+        )
+        out.push(p_bid)
+        idx = next_idx
+    }
+    out
+}
+
+/// Checks whether `lines[idx]` starts a structured (non-paragraph) block element that breaks a paragraph.
+priv fn is_block_breaker(doc: Document, s: str, lines: [LineSpan], idx: u64, end_idx: u64) -> bool {
+    let ln: view str = line_text(s, lines[idx])
+    if is_blank_line(ln) {
+        return true
+    }
+    let ind: u64 = count_indent(ln)
+    if ind >= ln.len() {
+        return true
+    }
+    let b: u8 = ln.byte(ind)
+    if b == '|' {
+        return true
+    }
+    if b == '#' {
+        if parse_block_begin_line(ln) is .Some(hdr) {
+            if find_block_end(s, lines, idx + 1u64, end_idx, hdr.name).is_some() {
+                return true
+            }
+        }
+        if parse_dyn_block_begin_line(ln).is_some() {
+            if find_dyn_block_end(s, lines, idx + 1u64, end_idx).is_some() {
+                return true
+            }
+        }
+        if parse_keyword_line(ln).is_some() || is_comment_line(ln) {
+            return true
+        }
+    }
+    if b == '-' {
+        if is_rule_line(ln) || parse_list_bullet(ln).is_some() {
+            return true
+        }
+    }
+    if b == '+' {
+        if is_table_el_start_line(ln) || parse_list_bullet(ln).is_some() {
+            return true
+        }
+    }
+    if (b == '*' && ind > 0u64) || std.text.is_ascii_digit(b) {
+        if parse_list_bullet(ln).is_some() {
+            return true
+        }
+    }
+    if b == ':' {
+        if parse_drawer_begin_line(ln).is_some() {
+            if find_drawer_end(s, lines, idx + 1u64, end_idx).is_some() {
+                return true
+            }
+        }
+        if is_fixed_width_line(ln) {
+            return true
+        }
+    }
+    if b == '[' && ind == 0u64 {
+        if parse_fn_def_header(ln).is_some() {
+            return true
+        }
+    }
+    if b == 'C' {
+        if parse_clock_line(ln).is_some() {
+            return true
+        }
+    }
+    if b == '\\' {
+        if parse_latex_env_begin(ln) is .Some((env_name, _)) {
+            if find_latex_env_end(s, lines, idx, end_idx, env_name).is_some() {
+                return true
+            }
+        }
+    }
+    let _ = doc
+    false
+}
+
+/// Finds the line index of matching `#+END_<name>` starting from `from_idx`.
+priv fn find_block_end(
+    s: str,
+    lines: [LineSpan],
+    from_idx: u64,
+    end_idx: u64,
+    name: str,
+) -> Option<u64> {
+    let i: u64 = from_idx
+    while i < end_idx {
+        if is_block_end_line(line_text(s, lines[i]), name) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the line index of matching `#+END:` starting from `from_idx`.
+priv fn find_dyn_block_end(s: str, lines: [LineSpan], from_idx: u64, end_idx: u64) -> Option<u64> {
+    let i: u64 = from_idx
+    while i < end_idx {
+        if is_dyn_block_end_line(line_text(s, lines[i])) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the line index of matching `:END:` starting from `from_idx`.
+priv fn find_drawer_end(s: str, lines: [LineSpan], from_idx: u64, end_idx: u64) -> Option<u64> {
+    let i: u64 = from_idx
+    while i < end_idx {
+        if is_drawer_end_line(line_text(s, lines[i])) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the line index containing `\end{name}` (may be on the same line as `\begin{name}`).
+priv fn find_latex_env_end(
+    s: str,
+    lines: [LineSpan],
+    begin_idx: u64,
+    end_idx: u64,
+    name: str,
+) -> Option<u64> {
+    let first: view str = line_text(s, lines[begin_idx])
+    let end_tag: str = "\\end{${name}}"
+    if first.contains(end_tag) {
+        return .Some(begin_idx)
+    }
+    let i: u64 = begin_idx + 1u64
+    while i < end_idx {
+        if is_latex_env_end(line_text(s, lines[i]), name) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Attempts to parse any structured block element at `lines[idx]`.
+priv fn try_parse_structured_block(
+    mut doc: Document,
+    s: str,
+    lines: [LineSpan],
+    idx: u64,
+    end_idx: u64,
+    move affiliated: Vec<AffiliatedKeyword>,
+    span_start: u64,
+    depth: u64,
+) -> Option<(u64, u64)> {
+    let ln: view str = line_text(s, lines[idx])
+    let ind: u64 = count_indent(ln)
+    if ind >= ln.len() {
+        return .None
+    }
+    let b: u8 = ln.byte(ind)
+
+    // 1. Footnote definition `[fn:label]` (column 0)
+    if b == '[' && ind == 0u64 {
+        if parse_fn_def_header(ln) is .Some((label, first_rest)) {
+            let raw_b: std.text.Builder = std.text.Builder.new()
+            raw_b.push_str(first_rest)
+            let cur: u64 = idx + 1u64
+            // Continue non-blank lines that don't start another footnote def or block breaker
+            while cur < end_idx {
+                let next_ln: view str = line_text(s, lines[cur])
+                if is_blank_line(next_ln) || is_block_breaker(doc, s, lines, cur, end_idx) {
+                    break
+                }
+                if !raw_b.is_empty() {
+                    raw_b.push_byte('\n')
+                }
+                raw_b.push_str(next_ln)
+                cur += 1u64
+            }
+            let raw: str = raw_b.finish()
+            let inlines: Vec<u64> = parse_inlines(mut doc, raw, .Standard)
+            let span: Span = Span { start: span_start, end: lines[cur - 1u64].text_end }
+            let bid: u64 = doc.alloc_block(.FootnoteDef { label, inlines, raw, affiliated, span })
+            return .Some((bid, cur))
+        }
+    }
+
+    // 2. Clock (`CLOCK: ...`) — does not accept affiliated keywords
+    if b == 'C' && affiliated.is_empty() {
+        if parse_clock_line(ln) is .Some(clk) {
+            let bid: u64 = doc.alloc_block(.Clock(clk))
+            return .Some((bid, idx + 1u64))
+        }
+    }
+
+    // 3. Horizontal rule (`-----`) or list
+    if b == '-' && is_rule_line(ln) {
+        let span: Span = Span { start: span_start, end: lines[idx].text_end }
+        let bid: u64 = doc.alloc_block(.Rule { span })
+        return .Some((bid, idx + 1u64))
+    }
+
+    // 4. `table.el` ASCII table (`+---+`)
+    if b == '+' && is_table_el_start_line(ln) {
+        let cur: u64 = idx + 1u64
+        while cur < end_idx {
+            let t_ln: view str = std.text.trim_view(line_text(s, lines[cur]))
+            if !t_ln.starts_with("|") && !t_ln.starts_with("+") {
+                break
+            }
+            cur += 1u64
+        }
+        let raw: str = join_lines_raw(s, lines, idx, cur)
+        let span: Span = Span { start: span_start, end: lines[cur - 1u64].text_end }
+        let bid: u64 = doc.alloc_block(.TableEl { raw, affiliated, span })
+        return .Some((bid, cur))
+    }
+
+    // 5. Lists (`-`, `+`, indented `*`, `1.`, `1)`)
+    if b == '-' || b == '+' || (b == '*' && ind > 0u64) || std.text.is_ascii_digit(b) {
+        if parse_list_bullet(ln).is_some() {
+            return parse_list_block(mut doc, s, lines, idx, end_idx, move affiliated, span_start, depth)
+        }
+    }
+
+    // 6. Pipe table (`| ... |`)
+    if b == '|' && is_pipe_table_line(ln) {
+        return parse_pipe_table(mut doc, s, lines, idx, end_idx, move affiliated, span_start)
+    }
+
+    // 7. Drawer (`:PROPERTIES:` or custom `:NAME:`) or FixedWidth (`: ...`)
+    if b == ':' {
+        if try_parse_property_drawer(s, lines, idx, end_idx) is .Some((props, next_idx)) {
+            let span: Span = Span { start: span_start, end: lines[next_idx - 1u64].text_end }
+            let bid: u64 = doc.alloc_block(.PropertyDrawer { properties: props, span })
+            return .Some((bid, next_idx))
+        }
+        if parse_drawer_begin_line(ln) is .Some(dname) {
+            if find_drawer_end(s, lines, idx + 1u64, end_idx) is .Some(end_ln) {
+                let inner_blocks: Vec<u64> = if depth < MAX_DEPTH {
+                    parse_blocks_range(mut doc, s, lines, idx + 1u64, end_ln, depth + 1u64)
+                } else {
+                    []
+                }
+                let span: Span = Span { start: span_start, end: lines[end_ln].text_end }
+                let bid: u64 = doc.alloc_block(.Drawer { name: dname, blocks: inner_blocks, span })
+                return .Some((bid, end_ln + 1u64))
+            }
+        }
+        if is_fixed_width_line(ln) {
+            let cur: u64 = idx
+            let buf: std.text.Builder = std.text.Builder.new()
+            while cur < end_idx && is_fixed_width_line(line_text(s, lines[cur])) {
+                let fw: view str = line_text(s, lines[cur])
+                let fw_ind: u64 = count_indent(fw)
+                if cur > idx {
+                    buf.push_byte('\n')
+                }
+                if fw_ind + 2u64 <= fw.len() {
+                    buf.push_str(fw[(fw_ind + 2u64)..fw.len()])
+                }
+                cur += 1u64
+            }
+            let span: Span = Span { start: span_start, end: lines[cur - 1u64].text_end }
+            let bid: u64 = doc.alloc_block(.FixedWidth { content: buf.finish(), affiliated, span })
+            return .Some((bid, cur))
+        }
+    }
+
+    // 8. `#` family: Greater/Lesser blocks, Dynamic blocks, Keywords/BabelCall, Comments
+    if b == '#' {
+        if parse_block_begin_line(ln) is .Some(hdr) {
+            if find_block_end(s, lines, idx + 1u64, end_idx, hdr.name) is .Some(end_ln) {
+                return parse_begin_end_block(
+                    mut doc,
+                    s,
+                    lines,
+                    idx,
+                    end_ln,
+                    move hdr,
+                    move affiliated,
+                    span_start,
+                    depth,
+                )
+            }
+        }
+        if parse_dyn_block_begin_line(ln) is .Some((dname, dargs)) {
+            if find_dyn_block_end(s, lines, idx + 1u64, end_idx) is .Some(end_ln) {
+                let content: str = join_lines_raw(s, lines, idx + 1u64, end_ln)
+                let span: Span = Span { start: span_start, end: lines[end_ln].text_end }
+                let bid: u64 = doc.alloc_block(.DynamicBlock {
+                    name: dname,
+                    arguments: dargs,
+                    content,
+                    affiliated,
+                    span,
+                })
+                return .Some((bid, end_ln + 1u64))
+            }
+        }
+        if parse_keyword_line(ln) is .Some(kw) {
+            let span: Span = Span { start: span_start, end: lines[idx].text_end }
+            if std.text.eq_ignore_ascii_case(kw.key, "CALL") {
+                let bid: u64 = doc.alloc_block(.BabelCall { value: kw.value, affiliated, span })
+                return .Some((bid, idx + 1u64))
+            }
+            let entry: KeywordEntry = KeywordEntry {
+                key: kw.key,
+                optional: kw.optional,
+                value: kw.value,
+                span,
+            }
+            doc.keywords.push(entry.clone())
+            let bid: u64 = doc.alloc_block(.Keyword(entry))
+            return .Some((bid, idx + 1u64))
+        }
+        if is_comment_line(ln) {
+            let cur: u64 = idx
+            let buf: std.text.Builder = std.text.Builder.new()
+            while cur < end_idx && is_comment_line(line_text(s, lines[cur])) {
+                let cm: view str = line_text(s, lines[cur])
+                let cm_ind: u64 = count_indent(cm)
+                if cur > idx {
+                    buf.push_byte('\n')
+                }
+                if cm_ind + 2u64 <= cm.len() {
+                    buf.push_str(cm[(cm_ind + 2u64)..cm.len()])
+                }
+                cur += 1u64
+            }
+            let span: Span = Span { start: span_start, end: lines[cur - 1u64].text_end }
+            let bid: u64 = doc.alloc_block(.Comment { content: buf.finish(), span })
+            return .Some((bid, cur))
+        }
+    }
+
+    // 9. LaTeX environment `\begin{NAME} ... \end{NAME}`
+    if b == '\\' {
+        if parse_latex_env_begin(ln) is .Some((env_name, begin_end_col)) {
+            if find_latex_env_end(s, lines, idx, end_idx, env_name) is .Some(end_ln) {
+                let raw: str = join_lines_raw(s, lines, idx, end_ln + 1u64)
+                let content: str = if end_ln == idx {
+                    let end_tag: str = "\\end{${env_name}}"
+                    let end_pos: u64 = ln.find_from(end_tag, begin_end_col) catch { NotFound => begin_end_col }
+                    ln[begin_end_col..end_pos].clone()
+                } else {
+                    join_lines_raw(s, lines, idx + 1u64, end_ln)
+                }
+                let span: Span = Span { start: span_start, end: lines[end_ln].text_end }
+                let bid: u64 = doc.alloc_block(.LatexEnvironment {
+                    name: env_name,
+                    content,
+                    raw,
+                    affiliated,
+                    span,
+                })
+                return .Some((bid, end_ln + 1u64))
+            }
+        }
+    }
+
+    .None
+}
+
+/// Joins lines `[from..to)` with `\n`.
+priv fn join_lines_raw(s: str, lines: [LineSpan], from: u64, to: u64) -> str {
+    if from >= to {
+        return ""
+    }
+    let b: std.text.Builder = std.text.Builder.new()
+    for i in from..to {
+        if i > from {
+            b.push_byte('\n')
+        }
+        b.push_str(line_text(s, lines[i]))
+    }
+    b.finish()
+}
+
+/// Pushes a single Org comma-quoted block line into `b`, stripping one leading `,` before `*`/`#+`.
+priv fn push_unescaped_org_block_line(line: str, mut b: std.text.Builder) {
+    let ind: u64 = count_indent(line)
+    let n: u64 = line.len()
+    if ind < n && line.byte(ind) == ',' {
+        let j: u64 = ind
+        while j < n && line.byte(j) == ',' {
+            j += 1u64
+        }
+        let is_escaped: bool = (j < n && line.byte(j) == '*')
+            || (j + 1u64 < n && line.byte(j) == '#' && line.byte(j + 1u64) == '+')
+        if is_escaped {
+            if ind > 0u64 {
+                b.push_str(line[0u64..ind])
+            }
+            b.push_str(line[(ind + 1u64)..n])
+            return
+        }
+    }
+    b.push_str(line)
+}
+
+/// Joins lines `[from..to)` with `\n`, applying Org `,`-unescaping to each line (for SRC/EXAMPLE/EXPORT).
+priv fn join_lines_unescaped(s: str, lines: [LineSpan], from: u64, to: u64) -> str {
+    if from >= to {
+        return ""
+    }
+    let b: std.text.Builder = std.text.Builder.new()
+    for i in from..to {
+        if i > from {
+            b.push_byte('\n')
+        }
+        push_unescaped_org_block_line(line_text(s, lines[i]), mut b)
+    }
+    b.finish()
+}
+
+/// Parses a matched `#+BEGIN_<NAME> ... #+END_<NAME>` block.
+priv fn parse_begin_end_block(
+    mut doc: Document,
+    s: str,
+    lines: [LineSpan],
+    begin_idx: u64,
+    end_idx: u64,
+    move hdr: BlockBeginHeader,
+    move affiliated: Vec<AffiliatedKeyword>,
+    span_start: u64,
+    depth: u64,
+) -> Option<(u64, u64)> {
+    let span: Span = Span { start: span_start, end: lines[end_idx].text_end }
+    let body_start: u64 = begin_idx + 1u64
+
+    if std.text.eq_ignore_ascii_case(hdr.name, "SRC") {
+        let (language, switches, parameters) = parse_src_header_args(hdr.rest)
+        let content: str = join_lines_unescaped(s, lines, body_start, end_idx)
+        let bid: u64 = doc.alloc_block(.SourceBlock {
+            language,
+            switches,
+            parameters,
+            content,
+            affiliated,
+            span,
+        })
+        return .Some((bid, end_idx + 1u64))
+    }
+
+    if std.text.eq_ignore_ascii_case(hdr.name, "EXAMPLE") {
+        let content: str = join_lines_unescaped(s, lines, body_start, end_idx)
+        let bid: u64 = doc.alloc_block(.ExampleBlock { content, affiliated, span })
+        return .Some((bid, end_idx + 1u64))
+    }
+
+    if std.text.eq_ignore_ascii_case(hdr.name, "COMMENT") {
+        let content: str = join_lines_raw(s, lines, body_start, end_idx)
+        let bid: u64 = doc.alloc_block(.CommentBlock { content, affiliated, span })
+        return .Some((bid, end_idx + 1u64))
+    }
+
+    if std.text.eq_ignore_ascii_case(hdr.name, "EXPORT") {
+        let backend_rest: view str = std.text.trim_view(hdr.rest)
+        let sp: u64 = 0u64
+        while sp < backend_rest.len() && !std.text.is_ascii_space(backend_rest.byte(sp)) {
+            sp += 1u64
+        }
+        let backend: str = backend_rest[0u64..sp].clone()
+        let content: str = join_lines_unescaped(s, lines, body_start, end_idx)
+        let bid: u64 = doc.alloc_block(.ExportBlock { backend, content, affiliated, span })
+        return .Some((bid, end_idx + 1u64))
+    }
+
+    if std.text.eq_ignore_ascii_case(hdr.name, "QUOTE") {
+        let blocks: Vec<u64> = if depth < MAX_DEPTH {
+            parse_blocks_range(mut doc, s, lines, body_start, end_idx, depth + 1u64)
+        } else {
+            []
+        }
+        let bid: u64 = doc.alloc_block(.QuoteBlock { blocks, affiliated, span })
+        return .Some((bid, end_idx + 1u64))
+    }
+
+    if std.text.eq_ignore_ascii_case(hdr.name, "CENTER") {
+        let blocks: Vec<u64> = if depth < MAX_DEPTH {
+            parse_blocks_range(mut doc, s, lines, body_start, end_idx, depth + 1u64)
+        } else {
+            []
+        }
+        let bid: u64 = doc.alloc_block(.CenterBlock { blocks, affiliated, span })
+        return .Some((bid, end_idx + 1u64))
+    }
+
+    if std.text.eq_ignore_ascii_case(hdr.name, "VERSE") {
+        let raw: str = join_lines_raw(s, lines, body_start, end_idx)
+        let inlines: Vec<u64> = parse_inlines(mut doc, raw, .Standard)
+        let bid: u64 = doc.alloc_block(.VerseBlock { inlines, raw, affiliated, span })
+        return .Some((bid, end_idx + 1u64))
+    }
+
+    // Special block `#+BEGIN_<CUSTOM> [params] ... #+END_<CUSTOM>`
+    let blocks: Vec<u64> = if depth < MAX_DEPTH {
+        parse_blocks_range(mut doc, s, lines, body_start, end_idx, depth + 1u64)
+    } else {
+        []
+    }
+    let parameters: Option<str> = if hdr.rest.is_empty() { .None } else { .Some(hdr.rest) }
+    let bid: u64 = doc.alloc_block(.SpecialBlock {
+        name: hdr.name,
+        parameters,
+        blocks,
+        affiliated,
+        span,
+    })
+    .Some((bid, end_idx + 1u64))
+}
+
+/// Parses an Org pipe table (`| a | b |` + `|---+---|` + optional trailing `#+TBLFM:`).
+priv fn parse_pipe_table(
+    mut doc: Document,
+    s: str,
+    lines: [LineSpan],
+    start_idx: u64,
+    end_idx: u64,
+    move affiliated: Vec<AffiliatedKeyword>,
+    span_start: u64,
+) -> Option<(u64, u64)> {
+    let row_ids: Vec<u64> = []
+    let cur: u64 = start_idx
+    while cur < end_idx && is_pipe_table_line(line_text(s, lines[cur])) {
+        let ln: view str = line_text(s, lines[cur])
+        let ind: u64 = count_indent(ln)
+        let trimmed: view str = ln[ind..ln.len()]
+        if trimmed.len() >= 2u64 && trimmed.byte(1u64) == '-' {
+            let rid: u64 = doc.alloc_table_row(.Rule)
+            row_ids.push(rid)
+        } else {
+            let cells: Vec<TableCell> = parse_table_row_cells(mut doc, trimmed)
+            let rid: u64 = doc.alloc_table_row(.Standard { cells })
+            row_ids.push(rid)
+        }
+        cur += 1u64
+    }
+    if row_ids.is_empty() {
+        return .None
+    }
+
+    // Consume any immediately following `#+TBLFM:` lines
+    let formulas: Vec<str> = []
+    while cur < end_idx {
+        if parse_keyword_line(line_text(s, lines[cur])) is .Some(kw) {
+            if std.text.eq_ignore_ascii_case(kw.key, "TBLFM") {
+                formulas.push(kw.value)
+                cur += 1u64
+                continue
+            }
+        }
+        break
+    }
+
+    let span: Span = Span { start: span_start, end: lines[cur - 1u64].text_end }
+    let bid: u64 = doc.alloc_block(.Table { rows: row_ids, formulas, affiliated, span })
+    .Some((bid, cur))
+}
+
+/// Splits a standard pipe row `| cell1 | cell2 |` into trimmed `TableCell`s with parsed inline objects.
+priv fn parse_table_row_cells(mut doc: Document, row: str) -> Vec<TableCell> {
+    let cells: Vec<TableCell> = []
+    let n: u64 = row.len()
+    if n == 0u64 || row.byte(0u64) != '|' {
+        return cells
+    }
+    // Strip trailing horizontal whitespace so trailing `|` is detected accurately
+    let trimmed_end: u64 = std.text.trim_end_view(row).len()
+    let has_trailing_pipe: bool = trimmed_end > 1u64 && row.byte(trimmed_end - 1u64) == '|'
+    let limit: u64 = if has_trailing_pipe { trimmed_end - 1u64 } else { trimmed_end }
+
+    // Bare `|` line -> empty row (0 cells)
+    if limit <= 1u64 {
+        return cells
+    }
+
+    let cell_start: u64 = 1u64
+    let i: u64 = 1u64
+    while i <= limit {
+        if i == limit || row.byte(i) == '|' {
+            let raw_cell: str = std.text.trim_view(row[cell_start..i]).to_owned()
+            let inlines: Vec<u64> = parse_inlines(mut doc, raw_cell, .Standard)
+            cells.push(TableCell { inlines, raw: raw_cell })
+            cell_start = i + 1u64
+        }
+        i += 1u64
+    }
+    cells
+}
+
+/// Parses an indented Org list (possibly containing nested lists, paragraphs, and blocks).
+priv fn parse_list_block(
+    mut doc: Document,
+    s: str,
+    lines: [LineSpan],
+    start_idx: u64,
+    end_idx: u64,
+    move affiliated: Vec<AffiliatedKeyword>,
+    span_start: u64,
+    depth: u64,
+) -> Option<(u64, u64)> {
+    let .Some(first_b) = parse_list_bullet(line_text(s, lines[start_idx])) else {
+        return .None
+    }
+    let base_indent: u64 = first_b.indent
+    let items: Vec<u64> = []
+    let cur: u64 = start_idx
+    let last_item_end: u64 = start_idx
+    let first_is_ordered: bool = first_b.ordered
+    let first_has_tag: bool = false
+
+    while cur < end_idx {
+        // Check for blank lines separating items (2 consecutive blank lines end the list!)
+        let blank_count: u64 = 0u64
+        let probe: u64 = cur
+        while probe < end_idx && is_blank_line(line_text(s, lines[probe])) {
+            blank_count += 1u64
+            probe += 1u64
+        }
+        if blank_count >= 2u64 || probe >= end_idx {
+            break
+        }
+        let .Some(bi) = parse_list_bullet(line_text(s, lines[probe])) else {
+            break
+        }
+        if bi.indent != base_indent {
+            break
+        }
+        // Start a separate list when switching between ordered (`1.`/`1)`) and unordered (`-`/`+`/`*`)
+        if !items.is_empty() && bi.ordered != first_is_ordered {
+            break
+        }
+        cur = probe
+        let (item_id, item_has_tag, next_cur, ended_by_two_blanks) =
+            parse_single_list_item(mut doc, s, lines, cur, end_idx, move bi, depth)
+        if items.is_empty() {
+            first_has_tag = item_has_tag
+        }
+        items.push(item_id)
+        last_item_end = if next_cur > cur { next_cur - 1u64 } else { cur }
+        cur = next_cur
+        if ended_by_two_blanks {
+            break
+        }
+    }
+
+    if items.is_empty() {
+        return .None
+    }
+
+    let kind: ListKind = if first_is_ordered {
+        .Ordered
+    } else if first_has_tag {
+        .Descriptive
+    } else {
+        .Unordered
+    }
+    let span: Span = Span { start: span_start, end: lines[last_item_end].text_end }
+    let bid: u64 = doc.alloc_block(.List { kind, items, affiliated, span })
+    .Some((bid, cur))
+}
+
+/// Parses a single list item (first line header + indented continuation blocks/sub-lists).
+/// Returns `(item_id, has_tag, next_line_idx, ended_by_two_blanks)`.
+priv fn parse_single_list_item(
+    mut doc: Document,
+    s: str,
+    lines: [LineSpan],
+    item_idx: u64,
+    end_idx: u64,
+    move bi: BulletInfo,
+    depth: u64,
+) -> (u64, bool, u64, bool) {
+    let first_ln: view str = line_text(s, lines[item_idx])
+    let rest: view str = first_ln[bi.rest_start..first_ln.len()]
+    let pos: u64 = 0u64
+
+    // 1. Optional counter `[@N]` / `[@A]`
+    let counter: Option<str> = .None
+    if rest.len() >= 4u64 && rest.byte(0u64) == '[' && rest.byte(1u64) == '@' {
+        let j: u64 = 2u64
+        while j < rest.len() && std.text.is_ascii_alnum(rest.byte(j)) {
+            j += 1u64
+        }
+        if j > 2u64 && j < rest.len() && rest.byte(j) == ']' {
+            counter = .Some(rest[2u64..j].clone())
+            pos = j + 1u64
+            while pos < rest.len() && (rest.byte(pos) == ' ' || rest.byte(pos) == '\t') {
+                pos += 1u64
+            }
+        }
+    }
+
+    // 2. Optional checkbox `[ ]`, `[X]`, `[-]`
+    let checkbox: Option<Checkbox> = .None
+    if pos + 3u64 <= rest.len() && rest.byte(pos) == '[' && rest.byte(pos + 2u64) == ']' {
+        let after_ok: bool = pos + 3u64 == rest.len()
+            || rest.byte(pos + 3u64) == ' '
+            || rest.byte(pos + 3u64) == '\t'
+        if after_ok {
+            let mid: u8 = rest.byte(pos + 1u64)
+            if mid == ' ' {
+                checkbox = .Some(.Unchecked)
+                pos += 3u64
+            } else if mid == 'X' || mid == 'x' {
+                checkbox = .Some(.Checked)
+                pos += 3u64
+            } else if mid == '-' {
+                checkbox = .Some(.Partial)
+                pos += 3u64
+            }
+            if checkbox.is_some() {
+                while pos < rest.len() && (rest.byte(pos) == ' ' || rest.byte(pos) == '\t') {
+                    pos += 1u64
+                }
+            }
+        }
+    }
+
+    // 3. Optional description tag (`term :: desc`) on unordered items
+    let tag_inlines: Vec<u64> = []
+    let has_tag: bool = false
+    let body_first_line: view str = rest[pos..rest.len()]
+    if !bi.ordered {
+        if find_desc_separator(body_first_line) is .Some((tag_end, desc_start)) {
+            let tag_str: view str = std.text.trim_end_view(body_first_line[0u64..tag_end])
+            tag_inlines = parse_inlines(mut doc, tag_str, .Standard)
+            has_tag = true
+            body_first_line = std.text.trim_start_view(body_first_line[desc_start..body_first_line.len()])
+        }
+    }
+
+    // 4. Determine the range of lines belonging to this list item body.
+    // Indentation inside multi-line `#+BEGIN_...#+END_` blocks does NOT terminate the list item!
+    let cur: u64 = item_idx + 1u64
+    let body_end: u64 = cur
+    let ended_by_two_blanks: bool = false
+    let prev_blank: bool = false
+    let last_non_blank: u64 = item_idx + 1u64
+
+    while cur < end_idx {
+        let cur_ln: view str = line_text(s, lines[cur])
+        if is_blank_line(cur_ln) {
+            if prev_blank {
+                // Two consecutive blank lines terminate the list item & entire list
+                ended_by_two_blanks = true
+                body_end = last_non_blank
+                cur += 1u64
+                break
+            }
+            prev_blank = true
+            cur += 1u64
+            continue
+        }
+        let line_ind: u64 = count_indent(cur_ln)
+        if line_ind <= bi.indent {
+            // Rewind to before any trailing single blank line (belongs between items or after list)
+            body_end = last_non_blank
+            if prev_blank {
+                cur -= 1u64
+            }
+            break
+        }
+        prev_blank = false
+
+        // If this indented line opens a `#+BEGIN_<NAME>` block, jump over the entire block
+        // so unindented lines inside the block body don't prematurely end the list item.
+        if parse_block_begin_line(cur_ln) is .Some(hdr) {
+            if find_block_end(s, lines, cur + 1u64, end_idx, hdr.name) is .Some(blk_end) {
+                cur = blk_end + 1u64
+                last_non_blank = cur
+                body_end = cur
+                continue
+            }
+        }
+        if parse_drawer_begin_line(cur_ln).is_some() {
+            if find_drawer_end(s, lines, cur + 1u64, end_idx) is .Some(drw_end) {
+                cur = drw_end + 1u64
+                last_non_blank = cur
+                body_end = cur
+                continue
+            }
+        }
+
+        cur += 1u64
+        last_non_blank = cur
+        body_end = cur
+    }
+
+    if !ended_by_two_blanks && prev_blank {
+        body_end = last_non_blank
+    }
+
+    // 5. Parse the list item's first paragraph + any subsequent indented blocks / nested lists
+    let item_blocks: Vec<u64> = []
+    let body_idx: u64 = item_idx + 1u64
+
+    // Collect first paragraph lines (starting with `body_first_line` plus indented continuation lines until blank or block breaker)
+    let p_buf: std.text.Builder = std.text.Builder.new()
+    let has_first_para: bool = !body_first_line.is_empty()
+    if has_first_para {
+        p_buf.push_str(body_first_line)
+    }
+    let p_end_line: u64 = item_idx
+    if has_first_para {
+        while body_idx < body_end {
+            let cont: view str = line_text(s, lines[body_idx])
+            if is_blank_line(cont) || is_block_breaker(doc, s, lines, body_idx, body_end) {
+                break
+            }
+            p_buf.push_byte('\n')
+            p_buf.push_str(std.text.trim_start_view(cont))
+            p_end_line = body_idx
+            body_idx += 1u64
+        }
+        let p_text: str = p_buf.finish()
+        let p_inlines: Vec<u64> = parse_inlines(mut doc, p_text, .Standard)
+        let p_span: Span = Span { start: lines[item_idx].start, end: lines[p_end_line].text_end }
+        let p_bid: u64 = doc.alloc_block(.Paragraph { inlines: p_inlines, affiliated: [], span: p_span })
+        item_blocks.push(p_bid)
+    }
+
+    // Parse remaining blocks inside the list item (nested lists, code blocks, extra paragraphs, etc.)
+    if body_idx < body_end && depth < MAX_DEPTH {
+        let more: Vec<u64> = parse_blocks_range(mut doc, s, lines, body_idx, body_end, depth + 1u64)
+        for bid in more {
+            item_blocks.push(bid)
+        }
+    }
+
+    let item_id: u64 = doc.alloc_list_item(ListItem {
+        indent: bi.indent,
+        bullet: bi.bullet,
+        counter,
+        checkbox,
+        tag: tag_inlines,
+        has_tag,
+        blocks: item_blocks,
+    })
+
+    (item_id, has_tag, cur, ended_by_two_blanks)
+}
+
+/// Finds the Org description list separator ` :: ` or ` ::` at EOL inside `s`.
+/// Returns `(tag_end, desc_start)` if found.
+priv fn find_desc_separator(s: str) -> Option<(u64, u64)> {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i + 2u64 <= n {
+        if s.byte(i) == ':' && s.byte(i + 1u64) == ':' {
+            let pre_ok: bool = i > 0u64 && (s.byte(i - 1u64) == ' ' || s.byte(i - 1u64) == '\t')
+            let post_ok: bool = i + 2u64 == n
+                || s.byte(i + 2u64) == ' '
+                || s.byte(i + 2u64) == '\t'
+            if pre_ok && post_ok {
+                return .Some((i, i + 2u64))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses a paragraph block starting at `lines[idx]`, consuming lines until blank line or block breaker.
+priv fn parse_paragraph(
+    mut doc: Document,
+    s: str,
+    lines: [LineSpan],
+    start_idx: u64,
+    end_idx: u64,
+    move affiliated: Vec<AffiliatedKeyword>,
+    span_start: u64,
+    depth: u64,
+) -> (u64, u64) {
+    let _ = depth
+    let cur: u64 = start_idx
+    let buf: std.text.Builder = std.text.Builder.new()
+    while cur < end_idx {
+        let ln: view str = line_text(s, lines[cur])
+        if cur > start_idx && is_block_breaker(doc, s, lines, cur, end_idx) {
+            break
+        }
+        if cur > start_idx {
+            buf.push_byte('\n')
+        }
+        buf.push_str(ln)
+        cur += 1u64
+    }
+    let text: str = buf.finish()
+    let inlines: Vec<u64> = parse_inlines(mut doc, text, .Standard)
+    let span: Span = Span { start: span_start, end: lines[cur - 1u64].text_end }
+    let bid: u64 = doc.alloc_block(.Paragraph { inlines, affiliated, span })
+    (bid, cur)
+}

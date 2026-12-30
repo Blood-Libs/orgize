@@ -1,0 +1,814 @@
+/// Org-mode timestamps, planning lines (`SCHEDULED`, `DEADLINE`, `CLOSED`), and `CLOCK` entries.
+namespace orgize
+
+/// Classification of an Org-mode timestamp.
+@derive(Copy, Eq, Show)
+pub enum TimestampKind {
+    /// Single active timestamp `<2026-12-30 Wed 14:30>`.
+    Active,
+    /// Single inactive timestamp `[2026-12-30 Wed]`.
+    Inactive,
+    /// Active date/time range `<...>--<...>` or `<2026-12-30 10:00-11:30>`.
+    ActiveRange,
+    /// Inactive date/time range `[...]--[...]` or `[2026-12-30 10:00-11:30]`.
+    InactiveRange,
+    /// Diary s-expression timestamp `<%%(org-calendar-holiday)>`.
+    Diary,
+}
+
+/// Time unit for repeater and warning-delay cookies.
+@derive(Copy, Eq, Show)
+pub enum TimeUnit {
+    /// `h` (hours).
+    Hour,
+    /// `d` (days).
+    Day,
+    /// `w` (weeks).
+    Week,
+    /// `m` (months).
+    Month,
+    /// `y` (years).
+    Year,
+}
+
+/// Repeater mark type (`+`, `++`, `.+`).
+@derive(Copy, Eq, Show)
+pub enum RepeaterKind {
+    /// `+N<unit>` — shift strictly by N units from scheduled date.
+    Cumulate,
+    /// `++N<unit>` — shift by multiples of N units until future.
+    CatchUp,
+    /// `.+N<unit>` — shift by N units from today's completion date.
+    Restart,
+}
+
+/// Warning delay mark type (`-`, `--`).
+@derive(Copy, Eq, Show)
+pub enum DelayKind {
+    /// `-N<unit>` — warn N units before every occurrence.
+    All,
+    /// `--N<unit>` — warn N units before the first occurrence only.
+    First,
+}
+
+/// Parsed repeater cookie such as `+1w`, `++2d`, or `.+1m`.
+@derive(Copy, Eq, Show)
+pub struct Repeater {
+    pub kind: RepeaterKind,
+    pub value: u32,
+    pub unit: TimeUnit,
+}
+
+/// Parsed warning delay cookie such as `-3d` or `--1w`.
+@derive(Copy, Eq, Show)
+pub struct Delay {
+    pub kind: DelayKind,
+    pub value: u32,
+    pub unit: TimeUnit,
+}
+
+/// Single date/time point inside an Org timestamp.
+@derive(Eq, Show)
+pub struct DateTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub dayname: Option<str>,
+    pub hour: Option<u8>,
+    pub minute: Option<u8>,
+}
+
+/// Parsed Org-mode timestamp (active, inactive, range, time range, or diary).
+@derive(Eq, Show)
+pub struct Timestamp {
+    pub kind: TimestampKind,
+    pub raw: str,
+    pub start: Option<DateTime>,
+    pub end: Option<DateTime>,
+    pub repeaters: Vec<Repeater>,
+    pub delays: Vec<Delay>,
+    pub diary: Option<str>,
+}
+
+/// Planning line immediately following a headline (`SCHEDULED:`, `DEADLINE:`, `CLOSED:`).
+@derive(Eq, Show)
+pub struct Planning {
+    pub scheduled: Option<Timestamp>,
+    pub deadline: Option<Timestamp>,
+    pub closed: Option<Timestamp>,
+}
+
+/// A `CLOCK:` tracking entry (either open or closed with duration `=> H:MM`).
+@derive(Eq, Show)
+pub struct Clock {
+    pub timestamp: Timestamp,
+    pub duration: Option<str>,
+    pub duration_minutes: Option<u64>,
+}
+
+/// Returns `true` if the timestamp is active (`<...>` or `<...>--<...>`).
+pub fn Timestamp.is_active(ts: Timestamp) -> bool {
+    ts.kind is .Active | .ActiveRange
+}
+
+/// Returns `true` if the timestamp is inactive (`[...]` or `[...]--[...]`).
+pub fn Timestamp.is_inactive(ts: Timestamp) -> bool {
+    ts.kind is .Inactive | .InactiveRange
+}
+
+/// Returns `true` if the timestamp is a diary s-expression (`<%%(...)>`).
+pub fn Timestamp.is_diary(ts: Timestamp) -> bool {
+    ts.kind is .Diary
+}
+
+/// Returns `true` if the timestamp represents a date range or time range.
+pub fn Timestamp.is_range(ts: Timestamp) -> bool {
+    ts.kind is .ActiveRange | .InactiveRange
+}
+
+/// Returns the first repeater cookie, if present.
+pub fn Timestamp.repeater(ts: Timestamp) -> Option<Repeater> {
+    if ts.repeaters.is_empty() {
+        .None
+    } else {
+        .Some(ts.repeaters[0u64])
+    }
+}
+
+/// Returns the first warning delay cookie, if present.
+pub fn Timestamp.delay(ts: Timestamp) -> Option<Delay> {
+    if ts.delays.is_empty() {
+        .None
+    } else {
+        .Some(ts.delays[0u64])
+    }
+}
+
+/// Formats a `TimeUnit` as its canonical single-letter suffix (`h`, `d`, `w`, `m`, `y`).
+pub fn TimeUnit.as_str(u: TimeUnit) -> str {
+    match u {
+        .Hour => "h",
+        .Day => "d",
+        .Week => "w",
+        .Month => "m",
+        .Year => "y",
+    }
+}
+
+/// Formats a `Repeater` as Org syntax (e.g. `+1w`, `++2d`, `.+1m`).
+pub fn Repeater.to_org(r: Repeater) -> str {
+    let prefix: str = match r.kind {
+        .Cumulate => "+",
+        .CatchUp => "++",
+        .Restart => ".+",
+    }
+    "${prefix}${r.value}${r.unit.as_str()}"
+}
+
+/// Formats a `Delay` as Org syntax (e.g. `-3d`, `--1w`).
+pub fn Delay.to_org(d: Delay) -> str {
+    let prefix: str = match d.kind {
+        .All => "-",
+        .First => "--",
+    }
+    "${prefix}${d.value}${d.unit.as_str()}"
+}
+
+/// Pushes a 2-digit zero-padded number into `b`.
+priv fn push_pad2(mut b: std.text.Builder, n: u8) {
+    if n < 10u8 {
+        b.push_byte('0')
+    }
+    b.push_u64(n.to_u64())
+}
+
+/// Pushes a 4-digit zero-padded year into `b`.
+priv fn push_pad4(mut b: std.text.Builder, n: u16) {
+    if n < 1000u16 {
+        b.push_byte('0')
+    }
+    if n < 100u16 {
+        b.push_byte('0')
+    }
+    if n < 10u16 {
+        b.push_byte('0')
+    }
+    b.push_u64(n.to_u64())
+}
+
+/// Formats `dt` date (and optional dayname/time) into `b`.
+priv fn write_datetime_into(mut b: std.text.Builder, dt: DateTime, include_time: bool) {
+    push_pad4(mut b, dt.year)
+    b.push_byte('-')
+    push_pad2(mut b, dt.month)
+    b.push_byte('-')
+    push_pad2(mut b, dt.day)
+    if dt.dayname is .Some(dn) {
+        if !dn.is_empty() {
+            b.push_byte(' ')
+            b.push_str(dn)
+        }
+    }
+    if include_time {
+        if dt.hour is .Some(hh) {
+            if dt.minute is .Some(mm) {
+                b.push_byte(' ')
+                push_pad2(mut b, hh)
+                b.push_byte(':')
+                push_pad2(mut b, mm)
+            }
+        }
+    }
+}
+
+/// Formats a `Timestamp` into canonical Org-mode syntax.
+pub fn Timestamp.to_org(ts: Timestamp) -> str {
+    if ts.kind is .Diary {
+        let body: str = match ts.diary {
+            .Some(s) => s,
+            .None => "",
+        }
+        return "<%%(${body})>"
+    }
+
+    let open_ch: u8 = if ts.is_active() { '<' } else { '[' }
+    let close_ch: u8 = if ts.is_active() { '>' } else { ']' }
+    let b: std.text.Builder = std.text.Builder.with_capacity(48u64)
+
+    let .Some(st) = ts.start else {
+        return ts.raw.clone()
+    }
+
+    // Check if this is an intra-day time range: same date, start has time, end has time, raw has no "--"
+    let same_day_time_range: bool = match ts.end {
+        .Some(en) => {
+            st.year == en.year
+                && st.month == en.month
+                && st.day == en.day
+                && st.hour.is_some()
+                && en.hour.is_some()
+                && !ts.raw.contains("--<")
+                && !ts.raw.contains("--[")
+        },
+        .None => false,
+    }
+
+    b.push_byte(open_ch)
+    write_datetime_into(mut b, st, true)
+
+    if same_day_time_range {
+        if ts.end is .Some(en) {
+            if en.hour is .Some(eh) {
+                if en.minute is .Some(em) {
+                    b.push_byte('-')
+                    push_pad2(mut b, eh)
+                    b.push_byte(':')
+                    push_pad2(mut b, em)
+                }
+            }
+        }
+        for r in ts.repeaters {
+            b.push_byte(' ')
+            b.push_str(r.to_org())
+        }
+        for d in ts.delays {
+            b.push_byte(' ')
+            b.push_str(d.to_org())
+        }
+        b.push_byte(close_ch)
+        return b.finish()
+    }
+
+    if ts.end is .Some(en) {
+        b.push_byte(close_ch)
+        b.push_str("--")
+        b.push_byte(open_ch)
+        write_datetime_into(mut b, en, true)
+        for r in ts.repeaters {
+            b.push_byte(' ')
+            b.push_str(r.to_org())
+        }
+        for d in ts.delays {
+            b.push_byte(' ')
+            b.push_str(d.to_org())
+        }
+        b.push_byte(close_ch)
+        return b.finish()
+    }
+
+    for r in ts.repeaters {
+        b.push_byte(' ')
+        b.push_str(r.to_org())
+    }
+    for d in ts.delays {
+        b.push_byte(' ')
+        b.push_str(d.to_org())
+    }
+    b.push_byte(close_ch)
+    b.finish()
+}
+
+/// Internal result for scanning a timestamp at byte offset `start`.
+pub struct ParsedTimestamp {
+    pub timestamp: Timestamp,
+    pub next_pos: u64,
+}
+
+/// Parses an exact 4-digit decimal number at `pos`.
+priv fn parse_digits_n(s: str, pos: u64, count: u64) -> Option<u64> {
+    if pos + count > s.len() {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..count {
+        let b: u8 = s.byte(pos + i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+/// Parses `YYYY-MM-DD` at `pos`, returning `(year, month, day, next_pos)`.
+priv fn parse_date_at(s: str, pos: u64) -> Option<(u16, u8, u8, u64)> {
+    if pos + 10u64 > s.len() {
+        return .None
+    }
+    if s.byte(pos + 4u64) != '-' || s.byte(pos + 7u64) != '-' {
+        return .None
+    }
+    let .Some(yr) = parse_digits_n(s, pos, 4u64) else { return .None }
+    let .Some(mo) = parse_digits_n(s, pos + 5u64, 2u64) else { return .None }
+    let .Some(dy) = parse_digits_n(s, pos + 8u64, 2u64) else { return .None }
+    .Some((yr.to_u16(), mo.to_u8(), dy.to_u8(), pos + 10u64))
+}
+
+/// Parses `H:MM` or `HH:MM` at `pos`, returning `(hour, minute, next_pos)`.
+priv fn parse_time_at(s: str, pos: u64) -> Option<(u8, u8, u64)> {
+    let n: u64 = s.len()
+    if pos + 4u64 > n {
+        return .None
+    }
+    // Try HH:MM first
+    if pos + 5u64 <= n
+        && std.text.is_ascii_digit(s.byte(pos))
+        && std.text.is_ascii_digit(s.byte(pos + 1u64))
+        && s.byte(pos + 2u64) == ':'
+        && std.text.is_ascii_digit(s.byte(pos + 3u64))
+        && std.text.is_ascii_digit(s.byte(pos + 4u64))
+    {
+        let h: u8 = ((s.byte(pos) - '0') * 10u8 + (s.byte(pos + 1u64) - '0'))
+        let m: u8 = ((s.byte(pos + 3u64) - '0') * 10u8 + (s.byte(pos + 4u64) - '0'))
+        return .Some((h, m, pos + 5u64))
+    }
+    // Try H:MM
+    if std.text.is_ascii_digit(s.byte(pos))
+        && s.byte(pos + 1u64) == ':'
+        && std.text.is_ascii_digit(s.byte(pos + 2u64))
+        && std.text.is_ascii_digit(s.byte(pos + 3u64))
+    {
+        let h: u8 = s.byte(pos) - '0'
+        let m: u8 = ((s.byte(pos + 2u64) - '0') * 10u8 + (s.byte(pos + 3u64) - '0'))
+        return .Some((h, m, pos + 4u64))
+    }
+    .None
+}
+
+/// Skips horizontal ASCII whitespace (` ` and `\t`).
+priv fn skip_hws(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = pos
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1u64
+    }
+    i
+}
+
+/// Checks if byte `b` can be part of an Org timestamp dayname (non-space, non-digit, non-delimiter).
+priv fn is_dayname_byte(b: u8) -> bool {
+    !std.text.is_ascii_space(b)
+        && !std.text.is_ascii_digit(b)
+        && b != '+'
+        && b != '-'
+        && b != ']'
+        && b != '>'
+        && b != '.'
+        && b != '<'
+        && b != '['
+}
+
+/// Parses a `TimeUnit` byte (`h`, `d`, `w`, `m`, `y`).
+priv fn parse_time_unit(b: u8) -> Option<TimeUnit> {
+    if b == 'h' {
+        .Some(.Hour)
+    } else if b == 'd' {
+        .Some(.Day)
+    } else if b == 'w' {
+        .Some(.Week)
+    } else if b == 'm' {
+        .Some(.Month)
+    } else if b == 'y' {
+        .Some(.Year)
+    } else {
+        .None
+    }
+}
+
+/// Scans zero or more whitespace-preceded repeater/delay cookies at `pos`.
+priv fn parse_modifiers_at(
+    s: str,
+    pos: u64,
+    mut repeaters: Vec<Repeater>,
+    mut delays: Vec<Delay>,
+) -> u64 {
+    let n: u64 = s.len()
+    let cur: u64 = pos
+    while cur < n {
+        let ws_end: u64 = skip_hws(s, cur)
+        if ws_end == cur || ws_end >= n {
+            break
+        }
+        let p: u64 = ws_end
+        let b0: u8 = s.byte(p)
+        let is_rep: bool = false
+        let rep_kind: RepeaterKind = .Cumulate
+        let del_kind: DelayKind = .All
+
+        if b0 == '+' {
+            is_rep = true
+            if p + 1u64 < n && s.byte(p + 1u64) == '+' {
+                rep_kind = .CatchUp
+                p += 2u64
+            } else {
+                rep_kind = .Cumulate
+                p += 1u64
+            }
+        } else if b0 == '.' && p + 1u64 < n && s.byte(p + 1u64) == '+' {
+            is_rep = true
+            rep_kind = .Restart
+            p += 2u64
+        } else if b0 == '-' {
+            is_rep = false
+            if p + 1u64 < n && s.byte(p + 1u64) == '-' {
+                del_kind = .First
+                p += 2u64
+            } else {
+                del_kind = .All
+                p += 1u64
+            }
+        } else {
+            break
+        }
+
+        let num_start: u64 = p
+        let val: u64 = 0u64
+        let overflow: bool = false
+        while p < n && std.text.is_ascii_digit(s.byte(p)) {
+            if val < 100000000u64 {
+                val = val * 10u64 + (s.byte(p) - '0').to_u64()
+            } else {
+                overflow = true
+            }
+            p += 1u64
+        }
+        if p == num_start || overflow || p >= n {
+            break
+        }
+        let .Some(unit) = parse_time_unit(s.byte(p)) else {
+            break
+        }
+        p += 1u64
+        if is_rep {
+            repeaters.push(Repeater { kind: rep_kind, value: val.to_u32(), unit })
+        } else {
+            delays.push(Delay { kind: del_kind, value: val.to_u32(), unit })
+        }
+        cur = p
+    }
+    cur
+}
+
+/// Parses a single bracketed date/time half `<...>` or `[...]` at `pos`.
+/// Returns `(start_dt, optional_end_time_dt, next_pos)`.
+priv fn parse_timestamp_half(
+    s: str,
+    pos: u64,
+    open_ch: u8,
+    close_ch: u8,
+    mut repeaters: Vec<Repeater>,
+    mut delays: Vec<Delay>,
+) -> Option<(DateTime, Option<DateTime>, u64)> {
+    let n: u64 = s.len()
+    if pos >= n || s.byte(pos) != open_ch {
+        return .None
+    }
+    let p: u64 = pos + 1u64
+    let .Some((year, month, day, after_date)) = parse_date_at(s, p) else {
+        return .None
+    }
+    p = after_date
+
+    // Optional dayname
+    let dayname: Option<str> = .None
+    let ws1: u64 = skip_hws(s, p)
+    if ws1 > p && ws1 < n && is_dayname_byte(s.byte(ws1)) {
+        let dn_start: u64 = ws1
+        let dn_end: u64 = ws1
+        while dn_end < n && is_dayname_byte(s.byte(dn_end)) {
+            dn_end += 1u64
+        }
+        if dn_end > dn_start && s.is_char_boundary(dn_end) {
+            dayname = .Some(s[dn_start..dn_end].clone())
+            p = dn_end
+        }
+    }
+
+    // Optional start time (and optional `-end_time`)
+    let hour: Option<u8> = .None
+    let minute: Option<u8> = .None
+    let end_dt: Option<DateTime> = .None
+
+    let ws2: u64 = skip_hws(s, p)
+    if ws2 > p {
+        if parse_time_at(s, ws2) is .Some((hh, mm, after_t)) {
+            hour = .Some(hh)
+            minute = .Some(mm)
+            p = after_t
+            if p < n && s.byte(p) == '-' {
+                if parse_time_at(s, p + 1u64) is .Some((eh, em, after_et)) {
+                    end_dt = .Some(DateTime {
+                        year,
+                        month,
+                        day,
+                        dayname: dayname.clone(),
+                        hour: .Some(eh),
+                        minute: .Some(em),
+                    })
+                    p = after_et
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+
+    // Optional repeater / delay cookies
+    p = parse_modifiers_at(s, p, mut repeaters, mut delays)
+    p = skip_hws(s, p)
+    if p >= n || s.byte(p) != close_ch {
+        return .None
+    }
+    p += 1u64
+
+    let dt: DateTime = DateTime { year, month, day, dayname, hour, minute }
+    .Some((dt, end_dt, p))
+}
+
+/// Parses a diary timestamp `<%%(...)>` at `pos`.
+pub fn parse_diary_timestamp_at(s: str, pos: u64) -> Option<ParsedTimestamp> {
+    let n: u64 = s.len()
+    if pos + 6u64 > n {
+        return .None
+    }
+    if s.byte(pos) != '<'
+        || s.byte(pos + 1u64) != '%'
+        || s.byte(pos + 2u64) != '%'
+        || s.byte(pos + 3u64) != '('
+    {
+        return .None
+    }
+    let body_start: u64 = pos + 4u64
+    let i: u64 = body_start
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == ')' {
+            if i + 1u64 < n && s.byte(i + 1u64) == '>' {
+                let end_pos: u64 = i + 2u64
+                let ts: Timestamp = Timestamp {
+                    kind: .Diary,
+                    raw: s[pos..end_pos].clone(),
+                    start: .None,
+                    end: .None,
+                    repeaters: [],
+                    delays: [],
+                    diary: .Some(s[body_start..i].clone()),
+                }
+                return .Some(ParsedTimestamp { timestamp: ts, next_pos: end_pos })
+            }
+            return .None
+        }
+        if b == '>' || b == '\n' || b == '\r' {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses an active (`<...>`) or inactive (`[...]`) Org timestamp (including ranges) at `pos`.
+pub fn parse_timestamp_at(s: str, pos: u64) -> Option<ParsedTimestamp> {
+    let n: u64 = s.len()
+    if pos >= n {
+        return .None
+    }
+    let b0: u8 = s.byte(pos)
+    if b0 == '<' {
+        if parse_diary_timestamp_at(s, pos) is .Some(diary_ts) {
+            return .Some(diary_ts)
+        }
+    }
+    let active: bool = if b0 == '<' {
+        true
+    } else if b0 == '[' {
+        false
+    } else {
+        return .None
+    }
+    let open_ch: u8 = if active { '<' } else { '[' }
+    let close_ch: u8 = if active { '>' } else { ']' }
+
+    let repeaters: Vec<Repeater> = []
+    let delays: Vec<Delay> = []
+    let .Some((start_dt, inline_end, after_first)) =
+        parse_timestamp_half(s, pos, open_ch, close_ch, mut repeaters, mut delays)
+    else {
+        return .None
+    }
+
+    if inline_end is .Some(end_dt) {
+        let kind: TimestampKind = if active { .ActiveRange } else { .InactiveRange }
+        let ts: Timestamp = Timestamp {
+            kind,
+            raw: s[pos..after_first].clone(),
+            start: .Some(start_dt),
+            end: .Some(end_dt),
+            repeaters,
+            delays,
+            diary: .None,
+        }
+        return .Some(ParsedTimestamp { timestamp: ts, next_pos: after_first })
+    }
+
+    // Check for `--` range to a second timestamp with matching brackets
+    if after_first + 2u64 < n
+        && s.byte(after_first) == '-'
+        && s.byte(after_first + 1u64) == '-'
+        && s.byte(after_first + 2u64) == open_ch
+    {
+        let rep2: Vec<Repeater> = repeaters.clone()
+        let del2: Vec<Delay> = delays.clone()
+        if parse_timestamp_half(s, after_first + 2u64, open_ch, close_ch, mut rep2, mut del2)
+            is .Some((end_dt, _, after_second))
+        {
+            let kind: TimestampKind = if active { .ActiveRange } else { .InactiveRange }
+            let ts: Timestamp = Timestamp {
+                kind,
+                raw: s[pos..after_second].clone(),
+                start: .Some(start_dt),
+                end: .Some(end_dt),
+                repeaters: rep2,
+                delays: del2,
+                diary: .None,
+            }
+            return .Some(ParsedTimestamp { timestamp: ts, next_pos: after_second })
+        }
+    }
+
+    let kind: TimestampKind = if active { .Active } else { .Inactive }
+    let ts: Timestamp = Timestamp {
+        kind,
+        raw: s[pos..after_first].clone(),
+        start: .Some(start_dt),
+        end: .None,
+        repeaters,
+        delays,
+        diary: .None,
+    }
+    .Some(ParsedTimestamp { timestamp: ts, next_pos: after_first })
+}
+
+/// Parses an entire string as a standalone Org-mode timestamp.
+pub fn parse_timestamp(input: str) -> Option<Timestamp> {
+    let trimmed: view str = std.text.trim_view(input)
+    let .Some(pt) = parse_timestamp_at(trimmed, 0u64) else {
+        return .None
+    }
+    if pt.next_pos == trimmed.len() {
+        .Some(pt.timestamp)
+    } else {
+        .None
+    }
+}
+
+/// Parses a `PLANNING` line (`SCHEDULED:`, `DEADLINE:`, `CLOSED:`) from `line` (without newline).
+pub fn parse_planning_line(line: str) -> Option<Planning> {
+    let n: u64 = line.len()
+    let i: u64 = skip_hws(line, 0u64)
+    let scheduled: Option<Timestamp> = .None
+    let deadline: Option<Timestamp> = .None
+    let closed: Option<Timestamp> = .None
+    let found: u64 = 0u64
+
+    while i < n {
+        let kind: u8 = 0u8
+        if std.text.matches_at(line, i, "SCHEDULED:") {
+            kind = 1u8
+            i += 10u64
+        } else if std.text.matches_at(line, i, "DEADLINE:") {
+            kind = 2u8
+            i += 9u64
+        } else if std.text.matches_at(line, i, "CLOSED:") {
+            kind = 3u8
+            i += 7u64
+        } else {
+            return .None
+        }
+
+        i = skip_hws(line, i)
+        let .Some(pt) = parse_timestamp_at(line, i) else {
+            return .None
+        }
+        if pt.timestamp.is_diary() {
+            return .None
+        }
+        if kind == 1u8 {
+            scheduled = .Some(pt.timestamp)
+        } else if kind == 2u8 {
+            deadline = .Some(pt.timestamp)
+        } else {
+            closed = .Some(pt.timestamp)
+        }
+        found += 1u64
+        i = skip_hws(line, pt.next_pos)
+    }
+
+    if found == 0u64 {
+        return .None
+    }
+    .Some(Planning { scheduled, deadline, closed })
+}
+
+/// Parses a `CLOCK:` line (without newline), e.g. `CLOCK: [2026-12-30 Wed 10:00]--[2026-12-30 Wed 11:30] =>  1:30`.
+pub fn parse_clock_line(line: str) -> Option<Clock> {
+    let n: u64 = line.len()
+    let i: u64 = skip_hws(line, 0u64)
+    if !std.text.matches_at(line, i, "CLOCK:") {
+        return .None
+    }
+    i = skip_hws(line, i + 6u64)
+    let .Some(pt) = parse_timestamp_at(line, i) else {
+        return .None
+    }
+    if pt.timestamp.is_diary() {
+        return .None
+    }
+    i = skip_hws(line, pt.next_pos)
+    if i == n {
+        return .Some(Clock {
+            timestamp: pt.timestamp,
+            duration: .None,
+            duration_minutes: .None,
+        })
+    }
+    if !std.text.matches_at(line, i, "=>") {
+        return .None
+    }
+    i = skip_hws(line, i + 2u64)
+    let dur_start: u64 = i
+    let hours: u64 = 0u64
+    let h_digits: u64 = 0u64
+    while i < n && std.text.is_ascii_digit(line.byte(i)) {
+        if hours < 1000000u64 {
+            hours = hours * 10u64 + (line.byte(i) - '0').to_u64()
+        }
+        h_digits += 1u64
+        i += 1u64
+    }
+    if h_digits == 0u64 || i >= n || line.byte(i) != ':' {
+        return .None
+    }
+    i += 1u64
+    let mins: u64 = 0u64
+    let m_digits: u64 = 0u64
+    while i < n && std.text.is_ascii_digit(line.byte(i)) {
+        if mins < 1000000u64 {
+            mins = mins * 10u64 + (line.byte(i) - '0').to_u64()
+        }
+        m_digits += 1u64
+        i += 1u64
+    }
+    if m_digits == 0u64 {
+        return .None
+    }
+    let dur_end: u64 = i
+    i = skip_hws(line, i)
+    if i != n {
+        return .None
+    }
+    .Some(Clock {
+        timestamp: pt.timestamp,
+        duration: .Some(line[dur_start..dur_end].clone()),
+        duration_minutes: .Some(hours * 60u64 + mins),
+    })
+}

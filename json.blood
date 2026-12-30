@@ -1,0 +1,797 @@
+/// Structured RFC 8259 JSON AST exporter powered by `std.json.Writer`.
+namespace orgize
+
+/// Serializes `doc` to compact JSON via `std.json.Writer`.
+pub fn to_json(doc: Document) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    write_document_json(doc, mut w)
+    w.finish()
+}
+
+/// Serializes `doc` to pretty-printed JSON (2-space indent).
+pub fn to_json_pretty(doc: Document) -> str fails { std.json.Bad } {
+    std.json.format_pretty(to_json(doc))?
+}
+
+/// Convenience method `Document.to_json(doc)`.
+pub fn Document.to_json(doc: Document) -> str {
+    to_json(doc)
+}
+
+/// Convenience method `Document.to_json_pretty(doc)`.
+pub fn Document.to_json_pretty(doc: Document) -> str fails { std.json.Bad } {
+    to_json_pretty(doc)?
+}
+
+/// Writes an `Option<str>` field (`str` or `null`).
+priv fn field_opt_str(mut w: std.json.Writer, name: str, v: Option<str>) {
+    match v {
+        .Some(s) => w.field_str(name, s),
+        .None => w.field_null(name),
+    }
+}
+
+/// Writes an `Option<u64>` field (`u64` or `null`).
+priv fn field_opt_u64(mut w: std.json.Writer, name: str, v: Option<u64>) {
+    match v {
+        .Some(n) => w.field_u64(name, n),
+        .None => w.field_null(name),
+    }
+}
+
+/// Writes a `Span` object `{ "start": ..., "end": ... }`.
+priv fn write_span_field(mut w: std.json.Writer, sp: Span) {
+    w.key("span")
+    w.begin_object()
+    w.field_u64("start", sp.start)
+    w.field_u64("end", sp.end)
+    w.end_object()
+}
+
+/// Writes a `DateTime` object.
+priv fn write_datetime_json(mut w: std.json.Writer, dt: DateTime) {
+    w.begin_object()
+    w.field_u64("year", dt.year.to_u64())
+    w.field_u64("month", dt.month.to_u64())
+    w.field_u64("day", dt.day.to_u64())
+    field_opt_str(mut w, "dayname", dt.dayname)
+    match dt.hour {
+        .Some(h) => w.field_u64("hour", h.to_u64()),
+        .None => w.field_null("hour"),
+    }
+    match dt.minute {
+        .Some(m) => w.field_u64("minute", m.to_u64()),
+        .None => w.field_null("minute"),
+    }
+    w.end_object()
+}
+
+/// Writes a `Timestamp` object.
+priv fn write_timestamp_json(mut w: std.json.Writer, ts: Timestamp) {
+    w.begin_object()
+    let kind_str: str = match ts.kind {
+        .Active => "active",
+        .Inactive => "inactive",
+        .ActiveRange => "active_range",
+        .InactiveRange => "inactive_range",
+        .Diary => "diary",
+    }
+    w.field_str("kind", kind_str)
+    w.field_str("raw", ts.raw)
+    w.key("start")
+    match ts.start {
+        .Some(dt) => write_datetime_json(mut w, dt),
+        .None => w.null(),
+    }
+    w.key("end")
+    match ts.end {
+        .Some(dt) => write_datetime_json(mut w, dt),
+        .None => w.null(),
+    }
+    w.key("repeaters")
+    w.begin_array()
+    for r in ts.repeaters {
+        w.begin_object()
+        let rk: str = match r.kind {
+            .Cumulate => "+",
+            .CatchUp => "++",
+            .Restart => ".+",
+        }
+        w.field_str("kind", rk)
+        w.field_u64("value", r.value.to_u64())
+        w.field_str("unit", r.unit.as_str())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("delays")
+    w.begin_array()
+    for d in ts.delays {
+        w.begin_object()
+        let dk: str = match d.kind {
+            .All => "-",
+            .First => "--",
+        }
+        w.field_str("kind", dk)
+        w.field_u64("value", d.value.to_u64())
+        w.field_str("unit", d.unit.as_str())
+        w.end_object()
+    }
+    w.end_array()
+    field_opt_str(mut w, "diary", ts.diary)
+    w.end_object()
+}
+
+/// Writes a `Clock` object.
+priv fn write_clock_json(mut w: std.json.Writer, clk: Clock) {
+    w.begin_object()
+    w.key("timestamp")
+    write_timestamp_json(mut w, clk.timestamp)
+    field_opt_str(mut w, "duration", clk.duration)
+    field_opt_u64(mut w, "duration_minutes", clk.duration_minutes)
+    w.end_object()
+}
+
+/// Writes a list of `Property` entries.
+priv fn write_properties_json(mut w: std.json.Writer, props: [Property]) {
+    w.begin_array()
+    for p in props {
+        w.begin_object()
+        w.field_str("key", p.key)
+        w.field_str("value", p.value)
+        w.field_bool("append", p.append)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Writes a list of `AffiliatedKeyword` entries.
+priv fn write_affiliated_json(mut w: std.json.Writer, kws: [AffiliatedKeyword]) {
+    w.begin_array()
+    for kw in kws {
+        w.begin_object()
+        w.field_str("key", kw.key)
+        field_opt_str(mut w, "optional", kw.optional)
+        w.field_str("value", kw.value)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Writes the root `Document` JSON object.
+priv fn write_document_json(doc: Document, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("type", "document")
+    field_opt_str(mut w, "title", doc.title())
+    field_opt_str(mut w, "author", doc.author())
+    field_opt_str(mut w, "date", doc.date())
+
+    w.key("filetags")
+    w.begin_array()
+    for t in doc.filetags {
+        w.str(t)
+    }
+    w.end_array()
+
+    w.key("file_properties")
+    write_properties_json(mut w, doc.file_properties.view_of())
+
+    w.key("keywords")
+    w.begin_array()
+    for kw in doc.keywords {
+        w.begin_object()
+        w.field_str("key", kw.key)
+        field_opt_str(mut w, "optional", kw.optional)
+        w.field_str("value", kw.value)
+        write_span_field(mut w, kw.span)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("preamble")
+    write_blocks_json(doc, doc.preamble_blocks.view_of(), mut w, 0u64)
+
+    w.key("headlines")
+    w.begin_array()
+    for hid in doc.top_headlines {
+        write_headline_json(doc, hid, mut w, 0u64)
+    }
+    w.end_array()
+
+    w.end_object()
+}
+
+/// Writes a single headline node and its children recursively.
+priv fn write_headline_json(doc: Document, hid: u64, mut w: std.json.Writer, depth: u64) {
+    if depth > MAX_DEPTH || hid >= doc.headlines.len() {
+        return
+    }
+    let h: view Headline = doc.headlines[hid]
+    w.begin_object()
+    w.field_str("type", "headline")
+    w.field_u64("id", h.id)
+    w.field_u64("level", h.level)
+    field_opt_str(mut w, "todo_keyword", h.todo_keyword)
+    match h.todo_type {
+        .Some(.Todo) => w.field_str("todo_type", "todo"),
+        .Some(.Done) => w.field_str("todo_type", "done"),
+        .None => w.field_null("todo_type"),
+    }
+    field_opt_str(mut w, "priority", h.priority)
+    w.field_bool("commented", h.commented)
+    w.field_str("title_raw", h.title_raw)
+
+    w.key("title")
+    write_inlines_json(doc, h.title.view_of(), mut w, 0u64)
+
+    w.key("tags")
+    w.begin_array()
+    for t in h.tags {
+        w.str(t)
+    }
+    w.end_array()
+
+    w.key("planning")
+    match h.planning {
+        .Some(pl) => {
+            w.begin_object()
+            w.key("scheduled")
+            match pl.scheduled {
+                .Some(ts) => write_timestamp_json(mut w, ts),
+                .None => w.null(),
+            }
+            w.key("deadline")
+            match pl.deadline {
+                .Some(ts) => write_timestamp_json(mut w, ts),
+                .None => w.null(),
+            }
+            w.key("closed")
+            match pl.closed {
+                .Some(ts) => write_timestamp_json(mut w, ts),
+                .None => w.null(),
+            }
+            w.end_object()
+        },
+        .None => w.null(),
+    }
+
+    w.key("properties")
+    write_properties_json(mut w, h.properties.view_of())
+
+    w.key("clocks")
+    w.begin_array()
+    for clk in h.clocks {
+        write_clock_json(mut w, clk)
+    }
+    w.end_array()
+
+    w.key("section")
+    write_blocks_json(doc, h.section_blocks.view_of(), mut w, depth + 1u64)
+
+    w.key("children")
+    w.begin_array()
+    for cid in h.children {
+        write_headline_json(doc, cid, mut w, depth + 1u64)
+    }
+    w.end_array()
+
+    write_span_field(mut w, h.span)
+    w.end_object()
+}
+
+/// Writes an array of block elements.
+priv fn write_blocks_json(doc: Document, ids: [u64], mut w: std.json.Writer, depth: u64) {
+    w.begin_array()
+    if depth <= MAX_DEPTH {
+        for bid in ids {
+            if bid < doc.blocks.len() {
+                write_block_json(doc, bid, mut w, depth)
+            }
+        }
+    }
+    w.end_array()
+}
+
+/// Writes a single block element.
+priv fn write_block_json(doc: Document, bid: u64, mut w: std.json.Writer, depth: u64) {
+    match doc.blocks[bid] {
+        .Paragraph { inlines, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "paragraph")
+            w.key("inlines")
+            write_inlines_json(doc, inlines.view_of(), mut w, 0u64)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .SourceBlock { language, switches, parameters, content, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "source_block")
+            field_opt_str(mut w, "language", language)
+            field_opt_str(mut w, "switches", switches)
+            field_opt_str(mut w, "parameters", parameters)
+            w.field_str("content", content)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .QuoteBlock { blocks, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "quote_block")
+            w.key("blocks")
+            write_blocks_json(doc, blocks.view_of(), mut w, depth + 1u64)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .VerseBlock { inlines, raw, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "verse_block")
+            w.field_str("raw", raw)
+            w.key("inlines")
+            write_inlines_json(doc, inlines.view_of(), mut w, 0u64)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .CenterBlock { blocks, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "center_block")
+            w.key("blocks")
+            write_blocks_json(doc, blocks.view_of(), mut w, depth + 1u64)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .ExampleBlock { content, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "example_block")
+            w.field_str("content", content)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .CommentBlock { content, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "comment_block")
+            w.field_str("content", content)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .ExportBlock { backend, content, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "export_block")
+            w.field_str("backend", backend)
+            w.field_str("content", content)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .SpecialBlock { name, parameters, blocks, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "special_block")
+            w.field_str("name", name)
+            field_opt_str(mut w, "parameters", parameters)
+            w.key("blocks")
+            write_blocks_json(doc, blocks.view_of(), mut w, depth + 1u64)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .DynamicBlock { name, arguments, content, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "dynamic_block")
+            w.field_str("name", name)
+            field_opt_str(mut w, "arguments", arguments)
+            w.field_str("content", content)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .Table { rows, formulas, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "table")
+            w.field_bool("has_header", doc.table_has_header(rows.view_of()))
+            w.key("rows")
+            w.begin_array()
+            for rid in rows {
+                if rid >= doc.table_rows.len() {
+                    continue
+                }
+                match doc.table_rows[rid] {
+                    .Rule => {
+                        w.begin_object()
+                        w.field_str("type", "rule")
+                        w.end_object()
+                    },
+                    .Standard { cells } => {
+                        w.begin_object()
+                        w.field_str("type", "standard")
+                        w.key("cells")
+                        w.begin_array()
+                        for cell in cells {
+                            w.begin_object()
+                            w.field_str("raw", cell.raw)
+                            w.key("inlines")
+                            write_inlines_json(doc, cell.inlines.view_of(), mut w, 0u64)
+                            w.end_object()
+                        }
+                        w.end_array()
+                        w.end_object()
+                    },
+                }
+            }
+            w.end_array()
+            w.key("formulas")
+            w.begin_array()
+            for fm in formulas {
+                w.str(fm)
+            }
+            w.end_array()
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .TableEl { raw, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "table_el")
+            w.field_str("raw", raw)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .List { kind, items, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "list")
+            let ks: str = match kind {
+                .Unordered => "unordered",
+                .Ordered => "ordered",
+                .Descriptive => "descriptive",
+            }
+            w.field_str("kind", ks)
+            w.key("items")
+            w.begin_array()
+            for iid in items {
+                if iid >= doc.list_items.len() {
+                    continue
+                }
+                let item: view ListItem = doc.list_items[iid]
+                w.begin_object()
+                w.field_u64("indent", item.indent)
+                w.field_str("bullet", item.bullet)
+                field_opt_str(mut w, "counter", item.counter)
+                match item.checkbox {
+                    .Some(.Unchecked) => w.field_str("checkbox", "unchecked"),
+                    .Some(.Checked) => w.field_str("checkbox", "checked"),
+                    .Some(.Partial) => w.field_str("checkbox", "partial"),
+                    .None => w.field_null("checkbox"),
+                }
+                w.field_bool("has_tag", item.has_tag)
+                w.key("tag")
+                write_inlines_json(doc, item.tag.view_of(), mut w, 0u64)
+                w.key("blocks")
+                write_blocks_json(doc, item.blocks.view_of(), mut w, depth + 1u64)
+                w.end_object()
+            }
+            w.end_array()
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .Rule { span } => {
+            w.begin_object()
+            w.field_str("type", "rule")
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .FixedWidth { content, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "fixed_width")
+            w.field_str("content", content)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .Comment { content, span } => {
+            w.begin_object()
+            w.field_str("type", "comment")
+            w.field_str("content", content)
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .FootnoteDef { label, inlines, raw, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "footnote_def")
+            w.field_str("label", label)
+            w.field_str("raw", raw)
+            w.key("inlines")
+            write_inlines_json(doc, inlines.view_of(), mut w, 0u64)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .LatexEnvironment { name, content, raw, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "latex_environment")
+            w.field_str("name", name)
+            w.field_str("content", content)
+            w.field_str("raw", raw)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .Drawer { name, blocks, span } => {
+            w.begin_object()
+            w.field_str("type", "drawer")
+            w.field_str("name", name)
+            w.key("blocks")
+            write_blocks_json(doc, blocks.view_of(), mut w, depth + 1u64)
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .PropertyDrawer { properties, span } => {
+            w.begin_object()
+            w.field_str("type", "property_drawer")
+            w.key("properties")
+            write_properties_json(mut w, properties.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+        .Clock(clk) => {
+            w.begin_object()
+            w.field_str("type", "clock")
+            w.key("clock")
+            write_clock_json(mut w, clk)
+            w.end_object()
+        },
+        .Keyword(kw) => {
+            w.begin_object()
+            w.field_str("type", "keyword")
+            w.field_str("key", kw.key)
+            field_opt_str(mut w, "optional", kw.optional)
+            w.field_str("value", kw.value)
+            write_span_field(mut w, kw.span)
+            w.end_object()
+        },
+        .BabelCall { value, affiliated, span } => {
+            w.begin_object()
+            w.field_str("type", "babel_call")
+            w.field_str("value", value)
+            w.key("affiliated")
+            write_affiliated_json(mut w, affiliated.view_of())
+            write_span_field(mut w, span)
+            w.end_object()
+        },
+    }
+}
+
+/// Writes an array of inline objects.
+priv fn write_inlines_json(doc: Document, ids: [u64], mut w: std.json.Writer, depth: u64) {
+    w.begin_array()
+    if depth <= MAX_DEPTH {
+        for id in ids {
+            if id < doc.inlines.len() {
+                write_inline_json(doc, id, mut w, depth)
+            }
+        }
+    }
+    w.end_array()
+}
+
+/// Writes a single inline object.
+priv fn write_inline_json(doc: Document, id: u64, mut w: std.json.Writer, depth: u64) {
+    match doc.inlines[id] {
+        .Text(s) => {
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("value", s)
+            w.end_object()
+        },
+        .Bold { children } => {
+            w.begin_object()
+            w.field_str("type", "bold")
+            w.key("children")
+            write_inlines_json(doc, children.view_of(), mut w, depth + 1u64)
+            w.end_object()
+        },
+        .Italic { children } => {
+            w.begin_object()
+            w.field_str("type", "italic")
+            w.key("children")
+            write_inlines_json(doc, children.view_of(), mut w, depth + 1u64)
+            w.end_object()
+        },
+        .Underline { children } => {
+            w.begin_object()
+            w.field_str("type", "underline")
+            w.key("children")
+            write_inlines_json(doc, children.view_of(), mut w, depth + 1u64)
+            w.end_object()
+        },
+        .Strike { children } => {
+            w.begin_object()
+            w.field_str("type", "strike")
+            w.key("children")
+            write_inlines_json(doc, children.view_of(), mut w, depth + 1u64)
+            w.end_object()
+        },
+        .Code(s) => {
+            w.begin_object()
+            w.field_str("type", "code")
+            w.field_str("value", s)
+            w.end_object()
+        },
+        .Verbatim(s) => {
+            w.begin_object()
+            w.field_str("type", "verbatim")
+            w.field_str("value", s)
+            w.end_object()
+        },
+        .Link { target, protocol, kind, description, has_description } => {
+            w.begin_object()
+            w.field_str("type", "link")
+            w.field_str("target", target)
+            let proto_s: str = match protocol {
+                .Http => "http",
+                .Https => "https",
+                .File => "file",
+                .Id => "id",
+                .CustomId => "custom_id",
+                .Mailto => "mailto",
+                .Internal => "internal",
+                .Other(p) => p,
+            }
+            w.field_str("protocol", proto_s)
+            w.field_str("kind", if kind is .Angle { "angle" } else { "bracket" })
+            w.field_bool("has_description", has_description)
+            w.key("description")
+            write_inlines_json(doc, description.view_of(), mut w, depth + 1u64)
+            w.end_object()
+        },
+        .FootnoteRef { label, definition, has_definition } => {
+            w.begin_object()
+            w.field_str("type", "footnote_ref")
+            w.field_str("label", label)
+            w.field_bool("has_definition", has_definition)
+            w.key("definition")
+            write_inlines_json(doc, definition.view_of(), mut w, depth + 1u64)
+            w.end_object()
+        },
+        .LatexFragment { kind, content, raw } => {
+            w.begin_object()
+            w.field_str("type", "latex_fragment")
+            let ks: str = match kind {
+                .InlineDollar => "inline_dollar",
+                .DisplayDollar => "display_dollar",
+                .InlineParen => "inline_paren",
+                .DisplayBracket => "display_bracket",
+                .Command => "command",
+            }
+            w.field_str("kind", ks)
+            w.field_str("content", content)
+            w.field_str("raw", raw)
+            w.end_object()
+        },
+        .Entity { name, html, utf8, latex, raw } => {
+            w.begin_object()
+            w.field_str("type", "entity")
+            w.field_str("name", name)
+            w.field_str("html", html)
+            w.field_str("utf8", utf8)
+            w.field_str("latex", latex)
+            w.field_str("raw", raw)
+            w.end_object()
+        },
+        .Subscript { children, braced } => {
+            w.begin_object()
+            w.field_str("type", "subscript")
+            w.field_bool("braced", braced)
+            w.key("children")
+            write_inlines_json(doc, children.view_of(), mut w, depth + 1u64)
+            w.end_object()
+        },
+        .Superscript { children, braced } => {
+            w.begin_object()
+            w.field_str("type", "superscript")
+            w.field_bool("braced", braced)
+            w.key("children")
+            write_inlines_json(doc, children.view_of(), mut w, depth + 1u64)
+            w.end_object()
+        },
+        .LineBreak => {
+            w.begin_object()
+            w.field_str("type", "line_break")
+            w.end_object()
+        },
+        .Cookie { kind, raw } => {
+            w.begin_object()
+            w.field_str("type", "cookie")
+            w.field_str("raw", raw)
+            match kind {
+                .Fraction { done, total } => {
+                    w.field_str("kind", "fraction")
+                    field_opt_u64(mut w, "done", done)
+                    field_opt_u64(mut w, "total", total)
+                },
+                .Percent { value } => {
+                    w.field_str("kind", "percent")
+                    field_opt_u64(mut w, "value", value)
+                },
+            }
+            w.end_object()
+        },
+        .Timestamp(ts) => {
+            w.begin_object()
+            w.field_str("type", "timestamp")
+            w.key("timestamp")
+            write_timestamp_json(mut w, ts)
+            w.end_object()
+        },
+        .Macro { name, args, raw_args } => {
+            w.begin_object()
+            w.field_str("type", "macro")
+            w.field_str("name", name)
+            field_opt_str(mut w, "raw_args", raw_args)
+            w.key("args")
+            w.begin_array()
+            for a in args {
+                w.str(a)
+            }
+            w.end_array()
+            w.end_object()
+        },
+        .Target(t) => {
+            w.begin_object()
+            w.field_str("type", "target")
+            w.field_str("value", t)
+            w.end_object()
+        },
+        .RadioTarget { children } => {
+            w.begin_object()
+            w.field_str("type", "radio_target")
+            w.key("children")
+            write_inlines_json(doc, children.view_of(), mut w, depth + 1u64)
+            w.end_object()
+        },
+        .Snippet { backend, value } => {
+            w.begin_object()
+            w.field_str("type", "snippet")
+            w.field_str("backend", backend)
+            w.field_str("value", value)
+            w.end_object()
+        },
+        .InlineSrc { language, options, body } => {
+            w.begin_object()
+            w.field_str("type", "inline_src")
+            w.field_str("language", language)
+            field_opt_str(mut w, "options", options)
+            w.field_str("body", body)
+            w.end_object()
+        },
+        .InlineCall { name, inside_header, arguments, end_header } => {
+            w.begin_object()
+            w.field_str("type", "inline_call")
+            w.field_str("name", name)
+            field_opt_str(mut w, "inside_header", inside_header)
+            w.field_str("arguments", arguments)
+            field_opt_str(mut w, "end_header", end_header)
+            w.end_object()
+        },
+    }
+}

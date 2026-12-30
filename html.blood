@@ -1,0 +1,668 @@
+/// Clean, safe HTML5 exporter for Org-mode `Document`s.
+namespace orgize
+
+/// Configuration options controlling HTML5 export (`to_html_with`).
+@derive(Copy, Eq, Show)
+pub struct HtmlOptions {
+    /// Wrap output in `<main>...</main>` (default: `true`).
+    pub wrap_main: bool,
+    /// Include headlines marked with the `COMMENT` keyword (default: `false`).
+    pub include_commented: bool,
+    /// Render TODO/DONE keyword badges inside headings (default: `true`).
+    pub include_todo_keywords: bool,
+    /// Render `[#A]` priority cookies inside headings (default: `false`).
+    pub include_priority: bool,
+    /// Render `:tag1:tag2:` tags inside headings (default: `false`).
+    pub include_tags: bool,
+    /// Append a `<section class="footnotes">` block when footnotes exist (default: `true`).
+    pub include_footnotes: bool,
+    /// Allow raw HTML passthrough from `#+BEGIN_EXPORT html` and `@@html:...@@` (default: `true`).
+    pub allow_raw_html: bool,
+}
+
+/// Returns default HTML5 export options.
+pub fn HtmlOptions.default() -> HtmlOptions {
+    HtmlOptions {
+        wrap_main: true,
+        include_commented: false,
+        include_todo_keywords: true,
+        include_priority: false,
+        include_tags: false,
+        include_footnotes: true,
+        allow_raw_html: true,
+    }
+}
+
+/// Escapes HTML-sensitive characters (`&`, `<`, `>`, `"`, `'`) into safe character entities.
+pub fn html_escape(s: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(s.len())
+    push_html_escaped(mut b, s)
+    b.finish()
+}
+
+/// Appends HTML-escaped `s` into `b` using chunked range copies for fast plain-text runs.
+priv fn push_html_escaped(mut b: std.text.Builder, s: str) {
+    let n: u64 = s.len()
+    let chunk_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = s.byte(i)
+        if ch == '&' || ch == '<' || ch == '>' || ch == '"' || ch == '\'' {
+            if i > chunk_start {
+                b.push_str(s[chunk_start..i])
+            }
+            if ch == '&' {
+                b.push_str("&amp;")
+            } else if ch == '<' {
+                b.push_str("&lt;")
+            } else if ch == '>' {
+                b.push_str("&gt;")
+            } else if ch == '"' {
+                b.push_str("&quot;")
+            } else {
+                b.push_str("&apos;")
+            }
+            chunk_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if chunk_start < n {
+        b.push_str(s[chunk_start..n])
+    }
+}
+
+/// Rendered footnote entry collected during traversal.
+priv struct CollectedFootnote {
+    label: str,
+    inlines: Vec<u64>,
+}
+
+/// Mutable state threaded through HTML export.
+priv struct HtmlState {
+    out: std.text.Builder,
+    opts: HtmlOptions,
+    inline_footnotes: Vec<CollectedFootnote>,
+    inline_fn_counter: u64,
+}
+
+/// Renders `doc` to HTML5 using default options.
+pub fn to_html(doc: Document) -> str {
+    to_html_with(doc, HtmlOptions.default())
+}
+
+/// Renders `doc` to HTML5 using `opts`.
+pub fn to_html_with(doc: Document, opts: HtmlOptions) -> str {
+    let st: HtmlState = HtmlState {
+        out: std.text.Builder.with_capacity(256u64),
+        opts,
+        inline_footnotes: [],
+        inline_fn_counter: 0u64,
+    }
+
+    if st.opts.wrap_main {
+        st.out.push_str("<main>")
+    }
+
+    // Preamble blocks (skipping FootnoteDef blocks, rendered in footnotes section)
+    if has_visible_blocks(doc, doc.preamble_blocks.view_of(), st.opts) {
+        st.out.push_str("<section>")
+        render_blocks(doc, doc.preamble_blocks.view_of(), mut st, 0u64)
+        st.out.push_str("</section>")
+    }
+
+    // Top-level headlines and their recursive subtrees
+    for hid in doc.top_headlines {
+        render_headline(doc, hid, mut st, 0u64)
+    }
+
+    // Footnotes section (block FootnoteDefs + inline `[fn:label:def]` definitions)
+    if st.opts.include_footnotes {
+        let block_fns: Vec<FootnoteInfo> = doc.footnotes()
+        if !block_fns.is_empty() || !st.inline_footnotes.is_empty() {
+            st.out.push_str("<section class=\"footnotes\"><ol>")
+            for fdef in block_fns {
+                st.out.push_str("<li id=\"fn-")
+                push_html_escaped(mut st.out, fdef.label)
+                st.out.push_str("\"><p>")
+                render_inlines(doc, fdef.inlines.view_of(), mut st, 0u64)
+                st.out.push_str("</p></li>")
+            }
+            let inf_len: u64 = st.inline_footnotes.len()
+            for idx in 0u64..inf_len {
+                let lbl: str = st.inline_footnotes[idx].label.clone()
+                let inls: Vec<u64> = st.inline_footnotes[idx].inlines.clone()
+                st.out.push_str("<li id=\"fn-")
+                push_html_escaped(mut st.out, lbl)
+                st.out.push_str("\"><p>")
+                render_inlines(doc, inls.view_of(), mut st, 0u64)
+                st.out.push_str("</p></li>")
+            }
+            st.out.push_str("</ol></section>")
+        }
+    }
+
+    if st.opts.wrap_main {
+        st.out.push_str("</main>")
+    }
+
+    st.out.finish()
+}
+
+/// Convenience method `Document.to_html(doc)`.
+pub fn Document.to_html(doc: Document) -> str {
+    to_html(doc)
+}
+
+/// Convenience method `Document.to_html_with(doc, opts)`.
+pub fn Document.to_html_with(doc: Document, opts: HtmlOptions) -> str {
+    to_html_with(doc, opts)
+}
+
+/// Returns `true` if at least one block in `ids` produces HTML output.
+priv fn has_visible_blocks(doc: Document, ids: [u64], opts: HtmlOptions) -> bool {
+    for bid in ids {
+        if bid >= doc.blocks.len() {
+            continue
+        }
+        match doc.blocks[bid] {
+            .Keyword(_)
+            | .Comment { .. }
+            | .CommentBlock { .. }
+            | .PropertyDrawer { .. }
+            | .Drawer { .. }
+            | .Clock(_)
+            | .BabelCall { .. }
+            | .FootnoteDef { .. } => {},
+            .ExportBlock { backend, .. } => {
+                if opts.allow_raw_html && std.text.eq_ignore_ascii_case(backend, "html") {
+                    return true
+                }
+            },
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Renders a headline subtree into `st.out`.
+priv fn render_headline(doc: Document, hid: u64, mut st: HtmlState, depth: u64) {
+    if depth > MAX_DEPTH || hid >= doc.headlines.len() {
+        return
+    }
+    let h: view Headline = doc.headlines[hid]
+    if h.commented && !st.opts.include_commented {
+        return
+    }
+    let lvl: u64 = if h.level < 1u64 {
+        1u64
+    } else if h.level > 6u64 {
+        6u64
+    } else {
+        h.level
+    }
+
+    st.out.push_str("<section>")
+    st.out.push_str("<h")
+    st.out.push_u64(lvl)
+    if h.property("CUSTOM_ID") is .Some(cid) {
+        if !cid.is_empty() {
+            st.out.push_str(" id=\"")
+            push_html_escaped(mut st.out, cid)
+            st.out.push_byte('"')
+        }
+    }
+    st.out.push_byte('>')
+
+    if st.opts.include_todo_keywords {
+        if h.todo_keyword is .Some(kw) {
+            let cls: str = match h.todo_type {
+                .Some(.Done) => "done",
+                _ => "todo",
+            }
+            st.out.push_str("<span class=\"")
+            st.out.push_str(cls)
+            st.out.push_str("\">")
+            push_html_escaped(mut st.out, kw)
+            st.out.push_str("</span> ")
+        }
+    }
+
+    if st.opts.include_priority {
+        if h.priority is .Some(pr) {
+            st.out.push_str("<span class=\"priority\">[#")
+            push_html_escaped(mut st.out, pr)
+            st.out.push_str("]</span> ")
+        }
+    }
+
+    render_inlines(doc, h.title.view_of(), mut st, 0u64)
+
+    if st.opts.include_tags && !h.tags.is_empty() {
+        st.out.push_str(" <span class=\"tags\">")
+        for tag in h.tags {
+            st.out.push_str("<span class=\"tag\">")
+            push_html_escaped(mut st.out, tag)
+            st.out.push_str("</span>")
+        }
+        st.out.push_str("</span>")
+    }
+
+    st.out.push_str("</h")
+    st.out.push_u64(lvl)
+    st.out.push_byte('>')
+
+    if !h.section_blocks.is_empty() {
+        render_blocks(doc, h.section_blocks.view_of(), mut st, depth + 1u64)
+    }
+
+    for child_id in h.children {
+        render_headline(doc, child_id, mut st, depth + 1u64)
+    }
+
+    st.out.push_str("</section>")
+}
+
+/// Renders a sequence of block IDs into `st.out`.
+priv fn render_blocks(doc: Document, ids: [u64], mut st: HtmlState, depth: u64) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    for bid in ids {
+        if bid >= doc.blocks.len() {
+            continue
+        }
+        render_block(doc, bid, mut st, depth)
+    }
+}
+
+/// Renders a single block node into `st.out`.
+priv fn render_block(doc: Document, bid: u64, mut st: HtmlState, depth: u64) {
+    match doc.blocks[bid] {
+        .Paragraph { inlines, .. } => {
+            st.out.push_str("<p>")
+            render_inlines(doc, inlines.view_of(), mut st, 0u64)
+            st.out.push_str("</p>")
+        },
+        .SourceBlock { language, content, .. } => {
+            match language {
+                .Some(lang) => {
+                    st.out.push_str("<pre><code class=\"language-")
+                    push_html_escaped(mut st.out, lang)
+                    st.out.push_str("\">")
+                },
+                .None => st.out.push_str("<pre><code>"),
+            }
+            push_html_escaped(mut st.out, content)
+            st.out.push_str("</code></pre>")
+        },
+        .QuoteBlock { blocks, .. } => {
+            st.out.push_str("<blockquote>")
+            render_blocks(doc, blocks.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</blockquote>")
+        },
+        .VerseBlock { inlines, .. } => {
+            st.out.push_str("<p class=\"verse\">")
+            render_verse_inlines(doc, inlines.view_of(), mut st, 0u64)
+            st.out.push_str("</p>")
+        },
+        .CenterBlock { blocks, .. } => {
+            st.out.push_str("<div class=\"center\">")
+            render_blocks(doc, blocks.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</div>")
+        },
+        .ExampleBlock { content, .. } => {
+            st.out.push_str("<pre class=\"example\">")
+            push_html_escaped(mut st.out, content)
+            st.out.push_str("</pre>")
+        },
+        .ExportBlock { backend, content, .. } => {
+            if st.opts.allow_raw_html && std.text.eq_ignore_ascii_case(backend, "html") {
+                st.out.push_str(content)
+            }
+        },
+        .SpecialBlock { name, blocks, .. } => {
+            st.out.push_str("<div class=\"")
+            push_html_escaped(mut st.out, std.text.ascii_lower_str(name))
+            st.out.push_str("\">")
+            render_blocks(doc, blocks.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</div>")
+        },
+        .DynamicBlock { name, content, .. } => {
+            st.out.push_str("<div class=\"dynamic-block\" data-name=\"")
+            push_html_escaped(mut st.out, name)
+            st.out.push_str("\"><pre>")
+            push_html_escaped(mut st.out, content)
+            st.out.push_str("</pre></div>")
+        },
+        .Table { rows, .. } => {
+            render_table(doc, rows.view_of(), mut st)
+        },
+        .TableEl { raw, .. } => {
+            st.out.push_str("<pre class=\"table-el\">")
+            push_html_escaped(mut st.out, raw)
+            st.out.push_str("</pre>")
+        },
+        .List { kind, items, .. } => {
+            render_list(doc, kind, items.view_of(), mut st, depth)
+        },
+        .Rule { .. } => {
+            st.out.push_str("<hr/>")
+        },
+        .FixedWidth { content, .. } => {
+            st.out.push_str("<pre class=\"fixed-width\">")
+            push_html_escaped(mut st.out, content)
+            st.out.push_str("</pre>")
+        },
+        .LatexEnvironment { raw, .. } => {
+            st.out.push_str("<div class=\"latex-environment\">")
+            push_html_escaped(mut st.out, raw)
+            st.out.push_str("</div>")
+        },
+        .Comment { .. }
+        | .CommentBlock { .. }
+        | .FootnoteDef { .. }
+        | .Drawer { .. }
+        | .PropertyDrawer { .. }
+        | .Clock(_)
+        | .Keyword(_)
+        | .BabelCall { .. } => {},
+    }
+}
+
+/// Renders an Org pipe table with `<thead>` and multiple `<tbody>` groups following Org rules.
+priv fn render_table(doc: Document, row_ids: [u64], mut st: HtmlState) {
+    let has_hdr: bool = doc.table_has_header(row_ids)
+    st.out.push_str("<table>")
+
+    // State machine: 0 = HeaderRule (before thead), 1 = Header (in thead),
+    // 2 = BodyRule (before tbody), 3 = Body (in tbody)
+    let state: u8 = if has_hdr { 0u8 } else { 2u8 }
+
+    for rid in row_ids {
+        if rid >= doc.table_rows.len() {
+            continue
+        }
+        match doc.table_rows[rid] {
+            .Rule => {
+                if state == 1u8 {
+                    st.out.push_str("</thead>")
+                    state = 2u8
+                } else if state == 3u8 {
+                    st.out.push_str("</tbody>")
+                    state = 2u8
+                }
+            },
+            .Standard { cells } => {
+                if state == 0u8 {
+                    st.out.push_str("<thead>")
+                    state = 1u8
+                } else if state == 2u8 {
+                    st.out.push_str("<tbody>")
+                    state = 3u8
+                }
+                let is_hdr_row: bool = state == 1u8
+                st.out.push_str("<tr>")
+                for cell in cells {
+                    if is_hdr_row {
+                        st.out.push_str("<th>")
+                        render_inlines(doc, cell.inlines.view_of(), mut st, 0u64)
+                        st.out.push_str("</th>")
+                    } else {
+                        st.out.push_str("<td>")
+                        render_inlines(doc, cell.inlines.view_of(), mut st, 0u64)
+                        st.out.push_str("</td>")
+                    }
+                }
+                st.out.push_str("</tr>")
+            },
+        }
+    }
+
+    if state == 1u8 {
+        st.out.push_str("</thead>")
+    } else if state == 3u8 {
+        st.out.push_str("</tbody>")
+    }
+    st.out.push_str("</table>")
+}
+
+/// Renders an Org list (`<ul>`, `<ol>`, or `<dl>`) including checkboxes and nested items.
+priv fn render_list(doc: Document, kind: ListKind, item_ids: [u64], mut st: HtmlState, depth: u64) {
+    match kind {
+        .Ordered => st.out.push_str("<ol>"),
+        .Descriptive => st.out.push_str("<dl>"),
+        .Unordered => st.out.push_str("<ul>"),
+    }
+
+    for iid in item_ids {
+        if iid >= doc.list_items.len() {
+            continue
+        }
+        let item: view ListItem = doc.list_items[iid]
+        if kind is .Descriptive {
+            st.out.push_str("<dt>")
+            render_inlines(doc, item.tag.view_of(), mut st, 0u64)
+            st.out.push_str("</dt><dd>")
+            render_checkbox(item.checkbox, mut st.out)
+            render_blocks(doc, item.blocks.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</dd>")
+        } else {
+            st.out.push_str("<li>")
+            render_checkbox(item.checkbox, mut st.out)
+            render_blocks(doc, item.blocks.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</li>")
+        }
+    }
+
+    match kind {
+        .Ordered => st.out.push_str("</ol>"),
+        .Descriptive => st.out.push_str("</dl>"),
+        .Unordered => st.out.push_str("</ul>"),
+    }
+}
+
+/// Renders an HTML5 disabled checkbox input for a list item checkbox state.
+priv fn render_checkbox(cb: Option<Checkbox>, mut out: std.text.Builder) {
+    match cb {
+        .Some(.Unchecked) => out.push_str("<input type=\"checkbox\" disabled/> "),
+        .Some(.Checked) => out.push_str("<input type=\"checkbox\" disabled checked/> "),
+        .Some(.Partial) => out.push_str("<input type=\"checkbox\" disabled data-state=\"partial\"/> "),
+        .None => {},
+    }
+}
+
+/// Renders inline objects inside a verse block, turning newlines in text nodes into `<br/>`.
+priv fn render_verse_inlines(doc: Document, ids: [u64], mut st: HtmlState, depth: u64) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    for id in ids {
+        if id >= doc.inlines.len() {
+            continue
+        }
+        if doc.inlines[id] is .Text(txt) {
+            let n: u64 = txt.len()
+            let start: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                if txt.byte(i) == '\n' {
+                    push_html_escaped(mut st.out, txt[start..i])
+                    st.out.push_str("<br/>")
+                    start = i + 1u64
+                }
+                i += 1u64
+            }
+            if start < n {
+                push_html_escaped(mut st.out, txt[start..n])
+            }
+        } else {
+            render_inline(doc, id, mut st, depth)
+        }
+    }
+}
+
+/// Renders a list of inline IDs into `st.out`.
+priv fn render_inlines(doc: Document, ids: [u64], mut st: HtmlState, depth: u64) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    for id in ids {
+        if id >= doc.inlines.len() {
+            continue
+        }
+        render_inline(doc, id, mut st, depth)
+    }
+}
+
+/// Renders a single inline object into `st.out`.
+priv fn render_inline(doc: Document, id: u64, mut st: HtmlState, depth: u64) {
+    match doc.inlines[id] {
+        .Text(s) => push_html_escaped(mut st.out, s),
+        .Bold { children } => {
+            st.out.push_str("<b>")
+            render_inlines(doc, children.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</b>")
+        },
+        .Italic { children } => {
+            st.out.push_str("<i>")
+            render_inlines(doc, children.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</i>")
+        },
+        .Underline { children } => {
+            st.out.push_str("<u>")
+            render_inlines(doc, children.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</u>")
+        },
+        .Strike { children } => {
+            st.out.push_str("<s>")
+            render_inlines(doc, children.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</s>")
+        },
+        .Code(s) => {
+            st.out.push_str("<code>")
+            push_html_escaped(mut st.out, s)
+            st.out.push_str("</code>")
+        },
+        .Verbatim(s) => {
+            st.out.push_str("<code>")
+            push_html_escaped(mut st.out, s)
+            st.out.push_str("</code>")
+        },
+        .Link { target, description, has_description, .. } => {
+            let href: str = if target.len() >= 5u64
+                && std.text.eq_ignore_ascii_case(target[0u64..5u64], "file:")
+            {
+                target[5u64..target.len()].clone()
+            } else {
+                target.clone()
+            }
+            if !has_description && is_image_target(href) {
+                st.out.push_str("<img src=\"")
+                push_html_escaped(mut st.out, href)
+                st.out.push_str("\"/>")
+            } else {
+                st.out.push_str("<a href=\"")
+                push_html_escaped(mut st.out, href)
+                st.out.push_str("\">")
+                if has_description {
+                    render_inlines(doc, description.view_of(), mut st, depth + 1u64)
+                } else {
+                    push_html_escaped(mut st.out, href)
+                }
+                st.out.push_str("</a>")
+            }
+        },
+        .FootnoteRef { label, definition, has_definition } => {
+            let fn_id: str = if label.is_empty() {
+                st.inline_fn_counter += 1u64
+                "anon-${st.inline_fn_counter}"
+            } else {
+                label.clone()
+            }
+            if has_definition {
+                st.inline_footnotes.push(CollectedFootnote {
+                    label: fn_id.clone(),
+                    inlines: definition.clone(),
+                })
+            }
+            st.out.push_str("<sup class=\"footref\"><a href=\"#fn-")
+            push_html_escaped(mut st.out, fn_id)
+            st.out.push_str("\">")
+            push_html_escaped(mut st.out, fn_id)
+            st.out.push_str("</a></sup>")
+        },
+        .LatexFragment { raw, .. } => {
+            st.out.push_str("<span class=\"math\">")
+            push_html_escaped(mut st.out, raw)
+            st.out.push_str("</span>")
+        },
+        .Entity { html, .. } => {
+            st.out.push_str(html)
+        },
+        .Subscript { children, .. } => {
+            st.out.push_str("<sub>")
+            render_inlines(doc, children.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</sub>")
+        },
+        .Superscript { children, .. } => {
+            st.out.push_str("<sup>")
+            render_inlines(doc, children.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</sup>")
+        },
+        .LineBreak => {
+            st.out.push_str("<br/>")
+        },
+        .Cookie { raw, .. } => {
+            st.out.push_str("<span class=\"cookie\">")
+            push_html_escaped(mut st.out, raw)
+            st.out.push_str("</span>")
+        },
+        .Timestamp(ts) => {
+            st.out.push_str("<span class=\"timestamp-wrapper\"><span class=\"timestamp\">")
+            push_html_escaped(mut st.out, ts.raw)
+            st.out.push_str("</span></span>")
+        },
+        .Macro { name, raw_args, .. } => {
+            st.out.push_str("{{{")
+            push_html_escaped(mut st.out, name)
+            if raw_args is .Some(a) {
+                st.out.push_byte('(')
+                push_html_escaped(mut st.out, a)
+                st.out.push_byte(')')
+            }
+            st.out.push_str("}}}")
+        },
+        .Target(t) => {
+            st.out.push_str("<a id=\"")
+            push_html_escaped(mut st.out, t)
+            st.out.push_str("\"></a>")
+        },
+        .RadioTarget { children } => {
+            let plain: str = doc.plain_text(children.view_of())
+            st.out.push_str("<a id=\"")
+            push_html_escaped(mut st.out, plain)
+            st.out.push_str("\">")
+            render_inlines(doc, children.view_of(), mut st, depth + 1u64)
+            st.out.push_str("</a>")
+        },
+        .Snippet { backend, value } => {
+            if st.opts.allow_raw_html && std.text.eq_ignore_ascii_case(backend, "html") {
+                st.out.push_str(value)
+            }
+        },
+        .InlineSrc { language, body, .. } => {
+            st.out.push_str("<code class=\"language-")
+            push_html_escaped(mut st.out, language)
+            st.out.push_str("\">")
+            push_html_escaped(mut st.out, body)
+            st.out.push_str("</code>")
+        },
+        .InlineCall { name, arguments, .. } => {
+            st.out.push_str("<code>call_")
+            push_html_escaped(mut st.out, name)
+            st.out.push_byte('(')
+            push_html_escaped(mut st.out, arguments)
+            st.out.push_str(")</code>")
+        },
+    }
+}

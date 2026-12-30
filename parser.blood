@@ -1,0 +1,456 @@
+/// Org-mode document and headline hierarchy parser.
+namespace orgize
+
+/// Parses an Org-mode document string with default configuration (`ParseConfig.default()`).
+pub fn parse(input: str) -> Document {
+    parse_with(input, ParseConfig.default())
+}
+
+/// Parses an Org-mode document string with an explicit `ParseConfig`.
+pub fn parse_with(input: str, move config: ParseConfig) -> Document {
+    let lines: Vec<LineSpan> = split_line_spans(input)
+    let effective_cfg: ParseConfig = move config
+    let filetags: Vec<str> = []
+
+    if effective_cfg.honor_in_buffer_settings {
+        prescan_in_buffer_settings(input, lines.view_of(), mut effective_cfg, mut filetags)
+    }
+
+    let doc: Document = Document.empty(move effective_cfg)
+    doc.filetags = move filetags
+
+    let n_lines: u64 = lines.len()
+    if n_lines == 0u64 {
+        return doc
+    }
+
+    let idx: u64 = 0u64
+
+    // Optional file-level `:PROPERTIES:` drawer at very top of document
+    if try_parse_property_drawer(input, lines.view_of(), idx, n_lines) is .Some((props, next_idx)) {
+        doc.file_properties = move props
+        idx = next_idx
+    }
+
+    // Find first headline line
+    let first_hdl: u64 = idx
+    while first_hdl < n_lines && !is_headline_line(line_text(input, lines[first_hdl])) {
+        first_hdl += 1u64
+    }
+
+    // Parse preamble (zeroth section before first headline)
+    if first_hdl > idx {
+        doc.preamble_blocks =
+            parse_blocks_range(mut doc, input, lines.view_of(), idx, first_hdl, 0u64)
+    }
+
+    // Parse headline hierarchy iteratively with an ancestor stack (stack-safe for any nesting depth!)
+    let stack: Vec<u64> = []
+    let h_idx: u64 = first_hdl
+    while h_idx < n_lines {
+        // Find end of this headline's section (start of next headline or EOF)
+        let next_hdl: u64 = h_idx + 1u64
+        while next_hdl < n_lines && !is_headline_line(line_text(input, lines[next_hdl])) {
+            next_hdl += 1u64
+        }
+
+        let hid: u64 = parse_headline_node(
+            mut doc,
+            input,
+            lines.view_of(),
+            h_idx,
+            next_hdl,
+            mut stack,
+        )
+        let _ = hid
+        h_idx = next_hdl
+    }
+
+    doc
+}
+
+/// Validates UTF-8 bytes and parses them as an Org-mode document.
+pub fn parse_bytes(bytes: [u8]) -> Document fails { std.Malformed } {
+    let text: str = std.text.from_utf8_slice(bytes)?
+    parse(text)
+}
+
+/// Validates UTF-8 bytes and parses them with custom `ParseConfig`.
+pub fn parse_bytes_with(bytes: [u8], move config: ParseConfig) -> Document fails { std.Malformed } {
+    let text: str = std.text.from_utf8_slice(bytes)?
+    parse_with(text, move config)
+}
+
+/// Convenience constructor `Document.parse(input)`.
+pub fn Document.parse(input: str) -> Document {
+    parse(input)
+}
+
+/// Convenience constructor `Document.parse_with(input, config)`.
+pub fn Document.parse_with(input: str, move config: ParseConfig) -> Document {
+    parse_with(input, move config)
+}
+
+/// Convenience constructor `Document.parse_bytes(bytes)`.
+pub fn Document.parse_bytes(bytes: [u8]) -> Document fails { std.Malformed } {
+    parse_bytes(bytes)?
+}
+
+/// Convenience method `ParseConfig.parse(cfg, input)`.
+pub fn ParseConfig.parse(move cfg: ParseConfig, input: str) -> Document {
+    parse_with(input, move cfg)
+}
+
+/// Pre-scans top-level in-buffer directives (`#+TODO:`, `#+SEQ_TODO:`, `#+TYP_TODO:`,
+/// `#+FILETAGS:`, `#+OPTIONS:`), skipping verbatim `#+BEGIN_...#+END_` block interiors.
+priv fn prescan_in_buffer_settings(
+    s: str,
+    lines: [LineSpan],
+    mut cfg: ParseConfig,
+    mut filetags: Vec<str>,
+) {
+    let n: u64 = lines.len()
+    let seen_todo: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let ln: view str = line_text(s, lines[i])
+        let ind: u64 = count_indent(ln)
+        if ind + 2u64 < ln.len() && ln.byte(ind) == '#' && ln.byte(ind + 1u64) == '+' {
+            // Skip inside #+BEGIN_<NAME> ... #+END_<NAME> verbatim blocks
+            if ind + 8u64 < ln.len() && std.text.eq_ignore_ascii_case(ln[ind..(ind + 8u64)], "#+BEGIN_") {
+                let ns: u64 = ind + 8u64
+                let ne: u64 = ns
+                while ne < ln.len() && !std.text.is_ascii_space(ln.byte(ne)) {
+                    ne += 1u64
+                }
+                let bname: view str = ln[ns..ne]
+                if !bname.is_empty() {
+                    let j: u64 = i + 1u64
+                    while j < n {
+                        let cand: view str = std.text.trim_view(line_text(s, lines[j]))
+                        if cand.len() == 6u64 + bname.len()
+                            && std.text.eq_ignore_ascii_case(cand[0u64..6u64], "#+END_")
+                            && std.text.eq_ignore_ascii_case(cand[6u64..cand.len()], bname)
+                        {
+                            i = j + 1u64
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if j < n {
+                        continue
+                    }
+                }
+            }
+
+            if parse_keyword_line(ln) is .Some(kw) {
+                if std.text.eq_ignore_ascii_case(kw.key, "TODO")
+                    || std.text.eq_ignore_ascii_case(kw.key, "SEQ_TODO")
+                    || std.text.eq_ignore_ascii_case(kw.key, "TYP_TODO")
+                {
+                    apply_todo_directive(mut cfg, kw.value, !seen_todo)
+                    seen_todo = true
+                } else if std.text.eq_ignore_ascii_case(kw.key, "FILETAGS") {
+                    parse_filetags_into(kw.value, mut filetags)
+                } else if std.text.eq_ignore_ascii_case(kw.key, "OPTIONS") {
+                    apply_options_directive(mut cfg, kw.value)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Parses a single headline and its immediate planning, property drawer, and section blocks,
+/// linking it into the headline hierarchy stack.
+priv fn parse_headline_node(
+    mut doc: Document,
+    s: str,
+    lines: [LineSpan],
+    h_idx: u64,
+    next_hdl_idx: u64,
+    mut stack: Vec<u64>,
+) -> u64 {
+    let hline: view str = line_text(s, lines[h_idx])
+    let n: u64 = hline.len()
+
+    // 1. Stars count (`level`)
+    let level: u64 = 0u64
+    while level < n && hline.byte(level) == '*' {
+        level += 1u64
+    }
+
+    // Skip spaces/tabs after stars
+    let p: u64 = level
+    while p < n && (hline.byte(p) == ' ' || hline.byte(p) == '\t') {
+        p += 1u64
+    }
+
+    // 2. Optional TODO / DONE keyword
+    let todo_keyword: Option<str> = .None
+    let todo_type: Option<TodoType> = .None
+    if p < n {
+        let w_end: u64 = p
+        while w_end < n && !std.text.is_ascii_space(hline.byte(w_end)) {
+            w_end += 1u64
+        }
+        let word: view str = hline[p..w_end]
+        if doc.config.is_todo_keyword(word) {
+            todo_keyword = .Some(word.to_owned())
+            todo_type = .Some(.Todo)
+            p = w_end
+            while p < n && (hline.byte(p) == ' ' || hline.byte(p) == '\t') {
+                p += 1u64
+            }
+        } else if doc.config.is_done_keyword(word) {
+            todo_keyword = .Some(word.to_owned())
+            todo_type = .Some(.Done)
+            p = w_end
+            while p < n && (hline.byte(p) == ' ' || hline.byte(p) == '\t') {
+                p += 1u64
+            }
+        }
+    }
+
+    // 3. Optional priority cookie `[#X]` (single Unicode scalar)
+    let priority: Option<str> = .None
+    if p + 4u64 <= n && hline.byte(p) == '[' && hline.byte(p + 1u64) == '#' {
+        let d: std.text.Decoded = std.text.decode_char(hline, p + 2u64)
+        let after_ch: u64 = p + 2u64 + d.len
+        if after_ch < n && hline.byte(after_ch) == ']' {
+            let after_prio: u64 = after_ch + 1u64
+            let boundary_ok: bool = after_prio == n
+                || hline.byte(after_prio) == ' '
+                || hline.byte(after_prio) == '\t'
+                || hline.byte(after_prio) == ':'
+            if boundary_ok {
+                priority = .Some(hline[(p + 2u64)..after_ch].clone())
+                p = after_prio
+                while p < n && (hline.byte(p) == ' ' || hline.byte(p) == '\t') {
+                    p += 1u64
+                }
+            }
+        }
+    }
+
+    // 4. Optional `COMMENT` keyword
+    let commented: bool = false
+    if p + 7u64 <= n && std.text.matches_at(hline, p, "COMMENT") {
+        if p + 7u64 == n || hline.byte(p + 7u64) == ' ' || hline.byte(p + 7u64) == '\t' {
+            commented = true
+            p += 7u64
+            while p < n && (hline.byte(p) == ' ' || hline.byte(p) == '\t') {
+                p += 1u64
+            }
+        }
+    }
+
+    // 5. Split trailing tags `:tag1:tag2:` from title
+    let rest: view str = std.text.trim_end_view(hline[p..n])
+    let (title_end, tags) = extract_headline_tags(rest)
+    let title_raw: str = std.text.trim_end_view(rest[0u64..title_end]).to_owned()
+    let title_inlines: Vec<u64> = parse_inlines(mut doc, title_raw, .Standard)
+
+    // 6. Optional planning line immediately after headline
+    let sec_idx: u64 = h_idx + 1u64
+    let planning: Option<Planning> = .None
+    if sec_idx < next_hdl_idx {
+        if parse_planning_line(line_text(s, lines[sec_idx])) is .Some(pl) {
+            planning = .Some(pl)
+            sec_idx += 1u64
+        }
+    }
+
+    // 7. Optional `:PROPERTIES:` drawer immediately after headline/planning
+    let properties: Vec<Property> = []
+    if sec_idx < next_hdl_idx {
+        if try_parse_property_drawer(s, lines, sec_idx, next_hdl_idx) is .Some((props, after_props)) {
+            properties = move props
+            sec_idx = after_props
+        }
+    }
+
+    // 8. Parse section body blocks
+    let section_blocks: Vec<u64> = if sec_idx < next_hdl_idx {
+        parse_blocks_range(mut doc, s, lines, sec_idx, next_hdl_idx, 0u64)
+    } else {
+        []
+    }
+
+    // 9. Collect clocks from section (both direct `CLOCK:` blocks and inside `:LOGBOOK:` drawers)
+    let clocks: Vec<Clock> = collect_section_clocks(doc, section_blocks.view_of())
+
+    // 10. Link into ancestor stack
+    while !stack.is_empty() {
+        let top_id: u64 = stack[stack.len() - 1u64]
+        if doc.headlines[top_id].level >= level {
+            let _ = stack.pop() catch { NotFound => 0u64 }
+        } else {
+            break
+        }
+    }
+
+    let parent: Option<u64> = if stack.is_empty() {
+        .None
+    } else {
+        .Some(stack[stack.len() - 1u64])
+    }
+
+    let hid: u64 = doc.headlines.len()
+    let end_line_idx: u64 = if next_hdl_idx > h_idx { next_hdl_idx - 1u64 } else { h_idx }
+    let span: Span = Span { start: lines[h_idx].start, end: lines[end_line_idx].text_end }
+
+    doc.headlines.push(Headline {
+        id: hid,
+        level,
+        parent,
+        todo_keyword,
+        todo_type,
+        priority,
+        commented,
+        title: title_inlines,
+        title_raw,
+        tags,
+        planning,
+        properties,
+        clocks,
+        section_blocks,
+        children: [],
+        span,
+    })
+
+    match parent {
+        .Some(pid) => {
+            doc.headlines[pid].children.push(hid)
+        },
+        .None => {
+            doc.top_headlines.push(hid)
+        },
+    }
+
+    stack.push(hid)
+    hid
+}
+
+/// Checks if a Unicode tag segment is valid Org headline tag characters (`alnum | _ | @ | # | %`).
+priv fn is_valid_tag_segment(seg: str) -> bool {
+    let n: u64 = seg.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(seg, i)
+        let ok: bool = std.text.is_alphanumeric(d.c)
+            || (d.len == 1u64 && (seg.byte(i) == '_' || seg.byte(i) == '@' || seg.byte(i) == '#' || seg.byte(i) == '%'))
+        if !ok {
+            return false
+        }
+        i += d.len
+    }
+    true
+}
+
+/// Extracts trailing `:tag1:tag2:` (including `:a: :b:` spaced tag groups) from a headline remainder.
+/// Returns `(title_end_offset, tags)`.
+priv fn extract_headline_tags(rest: str) -> (u64, Vec<str>) {
+    let n: u64 = rest.len()
+    if n < 3u64 || rest.byte(n - 1u64) != ':' {
+        return (n, [])
+    }
+
+    // Walk backwards across colon-separated segments (mirroring upstream `headline_tags_node`)
+    let rev_tags: Vec<str> = []
+    let i: u64 = n - 1u64
+    let can_not_be_ws: bool = true
+
+    while i > 0u64 {
+        // Find previous `:` before `i`
+        let found_colon: bool = false
+        let ii: u64 = i
+        while ii > 0u64 {
+            ii -= 1u64
+            if rest.byte(ii) == ':' {
+                found_colon = true
+                break
+            }
+        }
+        if !found_colon {
+            break
+        }
+        let seg: view str = rest[(ii + 1u64)..i]
+        if seg.is_empty() {
+            can_not_be_ws = false
+            i = ii
+        } else if is_valid_tag_segment(seg) {
+            rev_tags.push(seg.to_owned())
+            can_not_be_ws = false
+            i = ii
+        } else if is_only_hws(seg) && !can_not_be_ws {
+            can_not_be_ws = true
+            i = ii
+        } else {
+            break
+        }
+    }
+
+    if rev_tags.is_empty() {
+        return (n, [])
+    }
+
+    // Tag block must either start at index 0 or be preceded by horizontal whitespace
+    if i > 0u64 && rest.byte(i - 1u64) != ' ' && rest.byte(i - 1u64) != '\t' {
+        return (n, [])
+    }
+
+    // Reverse collected tags into left-to-right order
+    let tags: Vec<str> = Vec.with_capacity<str>(rev_tags.len())
+    let k: u64 = rev_tags.len()
+    while k > 0u64 {
+        k -= 1u64
+        tags.push(rev_tags[k].clone())
+    }
+
+    (i, tags)
+}
+
+/// Returns `true` if `s` is non-empty and consists only of spaces and tabs.
+priv fn is_only_hws(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b != ' ' && b != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+/// Collects `Clock` entries directly in a section or inside `:LOGBOOK:` drawers.
+priv fn collect_section_clocks(doc: Document, block_ids: [u64]) -> Vec<Clock> {
+    let out: Vec<Clock> = []
+    for bid in block_ids {
+        if bid >= doc.blocks.len() {
+            continue
+        }
+        match doc.blocks[bid] {
+            .Clock(clk) => out.push(clk.clone()),
+            .Drawer { name, blocks, .. } => {
+                if std.text.eq_ignore_ascii_case(name, "LOGBOOK") {
+                    for sub_id in blocks {
+                        if sub_id < doc.blocks.len() {
+                            if doc.blocks[sub_id] is .Clock(clk) {
+                                out.push(clk.clone())
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}

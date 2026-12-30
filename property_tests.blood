@@ -1,0 +1,239 @@
+/// Property-based roundtrip and trap-free fuzzing tests driven by `std.Tape`.
+namespace orgize
+
+/// Generates a random ASCII identifier word of length in `[min_len, max_len]`.
+priv fn draw_word(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let alpha: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let len: u64 = t.uint_span(min_len, max_len)
+    let out: str = ""
+    for _ in 0u64..len {
+        let idx: u64 = t.pick(alpha.len())
+        let b: u8 = alpha[idx]
+        if b < 128u8 {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Generates a random valid `Timestamp`.
+priv fn draw_timestamp(mut t: std.Tape) -> Timestamp {
+    let active: bool = t.bool()
+    let yr: u16 = t.uint_span(1970u64, 2099u64).to_u16()
+    let mo: u8 = t.uint_span(1u64, 12u64).to_u8()
+    let dy: u8 = t.uint_span(1u64, 28u64).to_u8()
+    let days: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let dayname: Option<str> = if t.bool() {
+        .Some(days[t.pick(7u64)].clone())
+    } else {
+        .None
+    }
+    let has_time: bool = t.bool()
+    let hh: Option<u8> = if has_time { .Some(t.uint_span(0u64, 23u64).to_u8()) } else { .None }
+    let mm: Option<u8> = if has_time { .Some(t.uint_span(0u64, 59u64).to_u8()) } else { .None }
+
+    let start_dt: DateTime = DateTime { year: yr, month: mo, day: dy, dayname, hour: hh, minute: mm }
+
+    let repeaters: Vec<Repeater> = []
+    if t.bool() {
+        let rk_idx: u64 = t.pick(3u64)
+        let rk: RepeaterKind = if rk_idx == 0u64 {
+            .Cumulate
+        } else if rk_idx == 1u64 {
+            .CatchUp
+        } else {
+            .Restart
+        }
+        let u_idx: u64 = t.pick(5u64)
+        let unit: TimeUnit = if u_idx == 0u64 {
+            .Hour
+        } else if u_idx == 1u64 {
+            .Day
+        } else if u_idx == 2u64 {
+            .Week
+        } else if u_idx == 3u64 {
+            .Month
+        } else {
+            .Year
+        }
+        let val: u32 = t.uint_span(1u64, 30u64).to_u32()
+        repeaters.push(Repeater { kind: rk, value: val, unit })
+    }
+
+    let delays: Vec<Delay> = []
+    if t.bool() {
+        let dk: DelayKind = if t.bool() { .All } else { .First }
+        let unit: TimeUnit = if t.bool() { .Day } else { .Week }
+        let val: u32 = t.uint_span(1u64, 14u64).to_u32()
+        delays.push(Delay { kind: dk, value: val, unit })
+    }
+
+    let is_range: bool = t.bool()
+    if is_range {
+        let yr2: u16 = t.uint_span(1970u64, 2099u64).to_u16()
+        let mo2: u8 = t.uint_span(1u64, 12u64).to_u8()
+        let dy2: u8 = t.uint_span(1u64, 28u64).to_u8()
+        let end_dt: DateTime = DateTime {
+            year: yr2,
+            month: mo2,
+            day: dy2,
+            dayname: .None,
+            hour: .None,
+            minute: .None,
+        }
+        let kind: TimestampKind = if active { .ActiveRange } else { .InactiveRange }
+        let raw_ts: Timestamp = Timestamp {
+            kind,
+            raw: "--<",
+            start: .Some(start_dt),
+            end: .Some(end_dt),
+            repeaters,
+            delays,
+            diary: .None,
+        }
+        let canonical: str = raw_ts.to_org()
+        Timestamp { raw: canonical, ..move raw_ts }
+    } else {
+        let kind: TimestampKind = if active { .Active } else { .Inactive }
+        let raw_ts: Timestamp = Timestamp {
+            kind,
+            raw: "",
+            start: .Some(start_dt),
+            end: .None,
+            repeaters,
+            delays,
+            diary: .None,
+        }
+        let canonical: str = raw_ts.to_org()
+        Timestamp { raw: canonical, ..move raw_ts }
+    }
+}
+
+test "property: Timestamp to_org -> parse_timestamp exact roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ts: Timestamp = draw_timestamp(mut t)
+    let formatted: str = ts.to_org()
+    let .Some(reparsed) = parse_timestamp(formatted) else {
+        assert false
+    }
+    assert reparsed == ts
+}
+
+test "property: Org document parse -> to_org -> parse roundtrip and valid JSON export" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let title: str = draw_word(mut t, 3u64, 10u64)
+    let author: str = draw_word(mut t, 3u64, 10u64)
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("#+TITLE: ")
+    b.push_str(title)
+    b.push_str("\n#+AUTHOR: ")
+    b.push_str(author)
+    b.push_str("\n\n")
+
+    let n_hdls: u64 = t.uint_span(1u64, 4u64)
+    for i in 0u64..n_hdls {
+        let lvl: u64 = if i == 0u64 { 1u64 } else { t.uint_span(1u64, 3u64) }
+        for _ in 0u64..lvl {
+            b.push_byte('*')
+        }
+        b.push_byte(' ')
+        let todo_pick: u64 = t.pick(3u64)
+        if todo_pick == 1u64 {
+            b.push_str("TODO ")
+        } else if todo_pick == 2u64 {
+            b.push_str("DONE ")
+        }
+        if t.bool() {
+            let pr: [str; 3] = ["A", "B", "C"]
+            b.push_str("[#")
+            b.push_str(pr[t.pick(3u64)])
+            b.push_str("] ")
+        }
+        b.push_str(draw_word(mut t, 3u64, 8u64))
+        if t.bool() {
+            b.push_str(" :")
+            b.push_str(draw_word(mut t, 2u64, 6u64))
+            b.push_byte(':')
+        }
+        b.push_byte('\n')
+
+        if t.bool() {
+            b.push_str(":PROPERTIES:\n:ID: ")
+            b.push_str(draw_word(mut t, 3u64, 8u64))
+            b.push_str("\n:END:\n")
+        }
+
+        // Body paragraph with emphasis and link
+        b.push_str("See *")
+        b.push_str(draw_word(mut t, 2u64, 6u64))
+        b.push_str("* at [[https://example.com/")
+        b.push_str(draw_word(mut t, 2u64, 6u64))
+        b.push_str("][link]].\n\n")
+
+        // Source block with lines that require comma-escaping
+        if t.bool() {
+            b.push_str("#+BEGIN_SRC text\n,* star line\n,#+kw line\n")
+            b.push_str(draw_word(mut t, 2u64, 8u64))
+            b.push_str("\n#+END_SRC\n\n")
+        }
+    }
+
+    let org_in: str = b.finish()
+    let d1: Document = parse(org_in)
+    let org_out: str = d1.to_org()
+    let d2: Document = parse(org_out)
+
+    assert d2.title() == d1.title()
+    assert d2.author() == d1.author()
+    assert d2.headlines().len() == d1.headlines().len()
+    assert d2.todos().len() == d1.todos().len()
+    assert d2.code_blocks().len() == d1.code_blocks().len()
+    assert d2.links().len() == d1.links().len()
+    for ci in 0u64..d1.code_blocks().len() {
+        assert d2.code_blocks()[ci].content == d1.code_blocks()[ci].content
+    }
+
+    // JSON export must always decode cleanly
+    let js: str = d1.to_json()
+    let val: std.json.Value = std.json.decode<std.json.Value>(js)?
+    assert val.kind() == .Object
+}
+
+test "property: arbitrary fuzzed bytes never trap parse/parse_bytes/to_html/to_org/to_json" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: [u8] = "*#+-|:<>[]( )/_~=^\\$,.\n\r\t@0129aAzZ"
+    let len: u64 = t.uint_span(0u64, 120u64)
+    let raw_bytes: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0u64..len {
+        let pick: u64 = t.pick(alphabet.len() + 2u64)
+        if pick < alphabet.len() {
+            raw_bytes.push(alphabet[pick])
+        } else {
+            raw_bytes.push(t.uint_span(0x80u64, 0xffu64).to_u8())
+        }
+    }
+
+    // parse_bytes either parses cleanly or fails with std.Malformed (never traps)
+    let ok: bool = try {
+        let doc: Document = parse_bytes(raw_bytes.view_of())?
+        let _html: str = doc.to_html_with(HtmlOptions { allow_raw_html: false, ..HtmlOptions.default() })
+        let _org: str = doc.to_org()
+        let js: str = doc.to_json()
+        let _v: std.json.Value = std.json.decode<std.json.Value>(js)?
+        true
+    } catch {
+        std.Malformed { .. } => true
+        std.json.Bad { .. } => false
+    }
+    assert ok
+
+    // Lossy UTF-8 string through parse + exporters must never trap and never emit raw `<script>`
+    let text: str = std.text.from_utf8_lossy(raw_bytes.view_of())
+    let doc2: Document = parse(text)
+    let html2: str = doc2.to_html_with(HtmlOptions { allow_raw_html: false, ..HtmlOptions.default() })
+    assert !html2.contains("<script>")
+    let org2: str = doc2.to_org()
+    let _doc3: Document = parse(org2)
+    let js2: str = doc2.to_json()
+    let _v2: std.json.Value = std.json.decode<std.json.Value>(js2)?
+}

@@ -1,0 +1,1236 @@
+/// Zero-copy byte-scanning Org-mode inline object parser.
+namespace orgize
+
+/// Object subset mode for inline parsing.
+@derive(Copy, Eq, Show)
+pub enum InlineMode {
+    /// Full standard Org objects (paragraphs, headline titles, table cells, footnote defs).
+    Standard,
+    /// Minimal subset used inside `<<<radio targets>>>`.
+    Minimal,
+    /// Objects allowed inside `[[target][description]]` (no nested links or footnotes).
+    LinkDescription,
+}
+
+/// Internal result for a single matched inline object.
+@derive(Copy)
+priv struct InlineMatch {
+    id: u64,
+    next_pos: u64,
+}
+
+/// Checks the Org-mode `PRE` boundary rule before text markup (`*`, `/`, `_`, `+`, `~`, `=`, `src_`, `call_`).
+@inline
+priv fn is_emphasis_pre(s: str, pos: u64) -> bool {
+    if pos == 0u64 {
+        return true
+    }
+    let b: u8 = s.byte(pos - 1u64)
+    b == ' '
+        || b == '\t'
+        || b == '\r'
+        || b == '\n'
+        || b == '-'
+        || b == '('
+        || b == '{'
+        || b == '\''
+        || b == '"'
+        || b == '\\'
+}
+
+/// Checks the Org-mode `POST` boundary rule after a closing emphasis marker.
+@inline
+priv fn is_emphasis_post(s: str, after_pos: u64) -> bool {
+    if after_pos >= s.len() {
+        return true
+    }
+    let b: u8 = s.byte(after_pos)
+    b == ' '
+        || b == '\t'
+        || b == '\r'
+        || b == '\n'
+        || b == '-'
+        || b == '.'
+        || b == ','
+        || b == ';'
+        || b == ':'
+        || b == '!'
+        || b == '?'
+        || b == '\''
+        || b == '"'
+        || b == ')'
+        || b == '}'
+        || b == '['
+}
+
+/// Checks the `PRE` boundary rule before subscript `_` and superscript `^`.
+@inline
+priv fn is_sub_sup_pre(s: str, pos: u64, mode: UseSubSuperscript) -> bool {
+    if mode is .Nil || pos == 0u64 {
+        return false
+    }
+    let prev: u8 = s.byte(pos - 1u64)
+    prev != ' ' && prev != '\t' && prev != '\r' && prev != '\n'
+}
+
+/// Checks if byte `b` can start any inline object in `mode`.
+@inline
+priv fn is_trigger_byte(b: u8, mode: InlineMode) -> bool {
+    if b == '*' || b == '/' || b == '_' || b == '+' || b == '=' || b == '~' || b == '\\' || b == '$' || b == '^' {
+        return true
+    }
+    match mode {
+        .Minimal => false,
+        .LinkDescription => b == '@' || b == '{' || b == '[' || b == 'c' || b == 's',
+        .Standard => b == '@' || b == '{' || b == '[' || b == '<' || b == 'c' || b == 's',
+    }
+}
+
+/// Parses inline objects from `s` in `mode`, allocating into `doc.inlines` and returning top-level IDs.
+pub fn parse_inlines(mut doc: Document, s: str, mode: InlineMode) -> Vec<u64> {
+    parse_inlines_depth(mut doc, s, mode, 0u64)
+}
+
+/// Depth-bounded inline scanner; appends plain text runs and matched inline objects into `doc.inlines`.
+priv fn parse_inlines_depth(mut doc: Document, s: str, mode: InlineMode, depth: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return out
+    }
+    if depth >= MAX_DEPTH {
+        let tid: u64 = doc.alloc_inline(.Text(s.clone()))
+        out.push(tid)
+        return out
+    }
+
+    let text_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        // Every Org inline object is at least 2 bytes long.
+        if i + 1u64 < n && is_trigger_byte(b, mode) {
+            if try_parse_inline_at(mut doc, s, i, mode, depth) is .Some(m) {
+                if i > text_start {
+                    let tid: u64 = doc.alloc_inline(.Text(s[text_start..i].clone()))
+                    out.push(tid)
+                }
+                out.push(m.id)
+                i = m.next_pos
+                text_start = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+
+    if text_start < n {
+        let tid: u64 = doc.alloc_inline(.Text(s[text_start..n].clone()))
+        out.push(tid)
+    }
+    out
+}
+
+/// Attempts to parse an inline object starting at byte offset `pos`.
+priv fn try_parse_inline_at(
+    mut doc: Document,
+    s: str,
+    pos: u64,
+    mode: InlineMode,
+    depth: u64,
+) -> Option<InlineMatch> {
+    let b: u8 = s.byte(pos)
+    let sub_mode: UseSubSuperscript = doc.config.use_sub_superscript
+
+    if b == '*' || b == '/' || b == '+' || b == '~' || b == '=' {
+        if is_emphasis_pre(s, pos) {
+            return parse_emphasis(mut doc, s, pos, b, depth)
+        }
+        return .None
+    }
+
+    if b == '_' {
+        if is_emphasis_pre(s, pos) {
+            if parse_emphasis(mut doc, s, pos, '_', depth) is .Some(em) {
+                return .Some(em)
+            }
+        }
+        if is_sub_sup_pre(s, pos, sub_mode) {
+            return parse_sub_or_sup(mut doc, s, pos, false, sub_mode, depth)
+        }
+        return .None
+    }
+
+    if b == '^' {
+        if is_sub_sup_pre(s, pos, sub_mode) {
+            return parse_sub_or_sup(mut doc, s, pos, true, sub_mode, depth)
+        }
+        return .None
+    }
+
+    if b == '$' {
+        return parse_latex_dollar(mut doc, s, pos)
+    }
+
+    if b == '\\' {
+        // Line break `\\` only in Standard mode and not preceded by `\`
+        if mode is .Standard && pos + 1u64 < s.len() && s.byte(pos + 1u64) == '\\' {
+            if pos == 0u64 || s.byte(pos - 1u64) != '\\' {
+                if parse_line_break(mut doc, s, pos) is .Some(lb) {
+                    return .Some(lb)
+                }
+            }
+        }
+        if parse_entity(mut doc, s, pos) is .Some(ent_m) {
+            return .Some(ent_m)
+        }
+        return parse_latex_backslash(mut doc, s, pos)
+    }
+
+    if mode is .Minimal {
+        return .None
+    }
+
+    if b == '@' {
+        return parse_snippet(mut doc, s, pos)
+    }
+
+    if b == '{' {
+        return parse_macro(mut doc, s, pos)
+    }
+
+    if b == 's' && is_emphasis_pre(s, pos) {
+        return parse_inline_src(mut doc, s, pos)
+    }
+
+    if b == 'c' && is_emphasis_pre(s, pos) {
+        return parse_inline_call(mut doc, s, pos)
+    }
+
+    if b == '[' {
+        if parse_cookie(mut doc, s, pos) is .Some(ck) {
+            return .Some(ck)
+        }
+        if mode is .Standard {
+            if parse_bracket_link(mut doc, s, pos, depth) is .Some(lk) {
+                return .Some(lk)
+            }
+            if parse_footnote_ref(mut doc, s, pos, depth) is .Some(fnr) {
+                return .Some(fnr)
+            }
+            if parse_timestamp_at(s, pos) is .Some(pt) {
+                let id: u64 = doc.alloc_inline(.Timestamp(pt.timestamp))
+                return .Some(InlineMatch { id, next_pos: pt.next_pos })
+            }
+        }
+        return .None
+    }
+
+    if b == '<' && mode is .Standard {
+        if parse_radio_target(mut doc, s, pos, depth) is .Some(rt) {
+            return .Some(rt)
+        }
+        if parse_target(mut doc, s, pos) is .Some(tg) {
+            return .Some(tg)
+        }
+        if parse_timestamp_at(s, pos) is .Some(pt) {
+            let id: u64 = doc.alloc_inline(.Timestamp(pt.timestamp))
+            return .Some(InlineMatch { id, next_pos: pt.next_pos })
+        }
+        return parse_angle_link(mut doc, s, pos)
+    }
+
+    .None
+}
+
+/// Parses emphasis markup (`*bold*`, `/italic/`, `_underline_`, `+strike+`, `~code~`, `=verbatim=`).
+priv fn parse_emphasis(
+    mut doc: Document,
+    s: str,
+    pos: u64,
+    marker: u8,
+    depth: u64,
+) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 3u64 > n || s.byte(pos) != marker {
+        return .None
+    }
+    let first_inner: u8 = s.byte(pos + 1u64)
+    if std.text.is_ascii_space(first_inner) {
+        return .None
+    }
+
+    let newlines: u64 = 0u64
+    let i: u64 = pos + 1u64
+    while i < n {
+        let ch: u8 = s.byte(i)
+        if ch == '\n' {
+            newlines += 1u64
+            if newlines >= 2u64 {
+                return .None
+            }
+        } else if ch == marker && i > pos + 1u64 {
+            let prev: u8 = s.byte(i - 1u64)
+            if !std.text.is_ascii_space(prev) && is_emphasis_post(s, i + 1u64) {
+                let inner: view str = s[(pos + 1u64)..i]
+                let id: u64 = if marker == '~' {
+                    doc.alloc_inline(.Code(inner.to_owned()))
+                } else if marker == '=' {
+                    doc.alloc_inline(.Verbatim(inner.to_owned()))
+                } else {
+                    let children: Vec<u64> = parse_inlines_depth(mut doc, inner, .Standard, depth + 1u64)
+                    if marker == '*' {
+                        doc.alloc_inline(.Bold { children })
+                    } else if marker == '/' {
+                        doc.alloc_inline(.Italic { children })
+                    } else if marker == '_' {
+                        doc.alloc_inline(.Underline { children })
+                    } else {
+                        doc.alloc_inline(.Strike { children })
+                    }
+                }
+                return .Some(InlineMatch { id, next_pos: i + 1u64 })
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses `[[target]]` or `[[target][description]]`.
+priv fn parse_bracket_link(
+    mut doc: Document,
+    s: str,
+    pos: u64,
+    depth: u64,
+) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 4u64 > n || s.byte(pos) != '[' || s.byte(pos + 1u64) != '[' {
+        return .None
+    }
+    let path_start: u64 = pos + 2u64
+    let i: u64 = path_start
+    while i < n {
+        let ch: u8 = s.byte(i)
+        if ch == ']' {
+            break
+        }
+        if ch == '<' || ch == '>' || ch == '\n' || ch == '\r' {
+            return .None
+        }
+        // Allow escaped `\[` or `\]` inside target path
+        if ch == '\\' && i + 1u64 < n && (s.byte(i + 1u64) == '[' || s.byte(i + 1u64) == ']') {
+            i += 2u64
+            continue
+        }
+        if ch == '[' {
+            return .None
+        }
+        i += 1u64
+    }
+    if i >= n || s.byte(i) != ']' {
+        return .None
+    }
+    let path_end: u64 = i
+    if i + 1u64 >= n {
+        return .None
+    }
+
+    let raw_target: str = unescape_link_target(s, path_start, path_end)
+    let protocol: LinkProtocol = detect_link_protocol(raw_target)
+
+    // Case 1: `[[target]]`
+    if s.byte(i + 1u64) == ']' {
+        let id: u64 = doc.alloc_inline(.Link {
+            target: raw_target,
+            protocol,
+            kind: .Bracket,
+            description: [],
+            has_description: false,
+        })
+        return .Some(InlineMatch { id, next_pos: i + 2u64 })
+    }
+
+    // Case 2: `[[target][description]]`
+    if s.byte(i + 1u64) != '[' {
+        return .None
+    }
+    let desc_start: u64 = i + 2u64
+    let j: u64 = desc_start
+    while j < n {
+        let ch: u8 = s.byte(j)
+        if ch == '[' {
+            return .None
+        }
+        if ch == ']' {
+            if j + 1u64 < n && s.byte(j + 1u64) == ']' {
+                let desc_slice: view str = s[desc_start..j]
+                let desc_nodes: Vec<u64> =
+                    parse_inlines_depth(mut doc, desc_slice, .LinkDescription, depth + 1u64)
+                let id: u64 = doc.alloc_inline(.Link {
+                    target: raw_target,
+                    protocol,
+                    kind: .Bracket,
+                    description: desc_nodes,
+                    has_description: true,
+                })
+                return .Some(InlineMatch { id, next_pos: j + 2u64 })
+            }
+            return .None
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Unescapes `\[` and `\]` in bracket link targets within `s[start..end]`.
+priv fn unescape_link_target(s: str, start: u64, end: u64) -> str {
+    let slice: view str = s[start..end]
+    if !slice.contains("\\[") && !slice.contains("\\]") {
+        return s[start..end].clone()
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        if s.byte(i) == '\\' && i + 1u64 < end {
+            let next: u8 = s.byte(i + 1u64)
+            if next == '[' || next == ']' {
+                b.push_byte(next)
+                i += 2u64
+                continue
+            }
+        }
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        b.push_char(d.c)
+        i += d.len
+    }
+    b.finish()
+}
+
+/// Parses an Org angle link `<protocol:path>` (e.g. `<https://orgmode.org>`, `<mailto:a@b.com>`).
+priv fn parse_angle_link(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 4u64 > n || s.byte(pos) != '<' {
+        return .None
+    }
+    let proto_start: u64 = pos + 1u64
+    if !std.text.is_ascii_alpha(s.byte(proto_start)) {
+        return .None
+    }
+    let i: u64 = proto_start + 1u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == ':' {
+            break
+        }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' {
+            return .None
+        }
+        i += 1u64
+    }
+    if i >= n || s.byte(i) != ':' {
+        return .None
+    }
+    let path_start: u64 = i + 1u64
+    let j: u64 = path_start
+    while j < n {
+        let b: u8 = s.byte(j)
+        if b == '>' {
+            break
+        }
+        if b == '<' || b == '\n' || b == '\r' || b == ' ' || b == '\t' {
+            return .None
+        }
+        j += 1u64
+    }
+    if j == path_start || j >= n || s.byte(j) != '>' {
+        return .None
+    }
+    let target: str = s[proto_start..j].clone()
+    let protocol: LinkProtocol = detect_link_protocol(target)
+    let id: u64 = doc.alloc_inline(.Link {
+        target,
+        protocol,
+        kind: .Angle,
+        description: [],
+        has_description: false,
+    })
+    .Some(InlineMatch { id, next_pos: j + 1u64 })
+}
+
+/// Parses a footnote reference `[fn:label]`, `[fn:label:definition]`, or `[fn::definition]`.
+priv fn parse_footnote_ref(
+    mut doc: Document,
+    s: str,
+    pos: u64,
+    depth: u64,
+) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 5u64 > n || !std.text.matches_at(s, pos, "[fn:") {
+        return .None
+    }
+    let label_start: u64 = pos + 4u64
+    let i: u64 = label_start
+    while i < n {
+        let b: u8 = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i >= n {
+        return .None
+    }
+    let label: str = s[label_start..i].clone()
+    let ch: u8 = s.byte(i)
+
+    // `[fn:label]` (label must be non-empty when no inline definition)
+    if ch == ']' {
+        if label.is_empty() {
+            return .None
+        }
+        let id: u64 = doc.alloc_inline(.FootnoteRef {
+            label,
+            definition: [],
+            has_definition: false,
+        })
+        return .Some(InlineMatch { id, next_pos: i + 1u64 })
+    }
+
+    // `[fn:label:definition]` or `[fn::definition]` with balanced `[...]`
+    if ch != ':' {
+        return .None
+    }
+    let def_start: u64 = i + 1u64
+    let j: u64 = def_start
+    let pairs: u64 = 1u64
+    while j < n {
+        let b: u8 = s.byte(j)
+        if b == '[' {
+            pairs += 1u64
+        } else if b == ']' {
+            pairs -= 1u64
+            if pairs == 0u64 {
+                let def_slice: view str = s[def_start..j]
+                let def_nodes: Vec<u64> =
+                    parse_inlines_depth(mut doc, def_slice, .Standard, depth + 1u64)
+                let id: u64 = doc.alloc_inline(.FootnoteRef {
+                    label,
+                    definition: def_nodes,
+                    has_definition: true,
+                })
+                return .Some(InlineMatch { id, next_pos: j + 1u64 })
+            }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Parses a statistics cookie `[1/3]`, `[50%]`, `[%]`, `[/]`, `[100/]`, `[/100]`.
+priv fn parse_cookie(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 3u64 > n || s.byte(pos) != '[' {
+        return .None
+    }
+    let i: u64 = pos + 1u64
+    let d1_start: u64 = i
+    let d1_val: u64 = 0u64
+    let d1_overflow: bool = false
+    while i < n && std.text.is_ascii_digit(s.byte(i)) {
+        if d1_val < 1000000000000u64 {
+            d1_val = d1_val * 10u64 + (s.byte(i) - '0').to_u64()
+        } else {
+            d1_overflow = true
+        }
+        i += 1u64
+    }
+    let has_d1: bool = i > d1_start && !d1_overflow
+    if i >= n {
+        return .None
+    }
+    let sep: u8 = s.byte(i)
+    if sep == '%' {
+        if i + 1u64 < n && s.byte(i + 1u64) == ']' {
+            let end_pos: u64 = i + 2u64
+            let id: u64 = doc.alloc_inline(.Cookie {
+                kind: .Percent { value: if has_d1 { .Some(d1_val) } else { .None } },
+                raw: s[pos..end_pos].clone(),
+            })
+            return .Some(InlineMatch { id, next_pos: end_pos })
+        }
+        return .None
+    }
+    if sep == '/' {
+        i += 1u64
+        let d2_start: u64 = i
+        let d2_val: u64 = 0u64
+        let d2_overflow: bool = false
+        while i < n && std.text.is_ascii_digit(s.byte(i)) {
+            if d2_val < 1000000000000u64 {
+                d2_val = d2_val * 10u64 + (s.byte(i) - '0').to_u64()
+            } else {
+                d2_overflow = true
+            }
+            i += 1u64
+        }
+        let has_d2: bool = i > d2_start && !d2_overflow
+        if i < n && s.byte(i) == ']' {
+            let end_pos: u64 = i + 1u64
+            let id: u64 = doc.alloc_inline(.Cookie {
+                kind: .Fraction {
+                    done: if has_d1 { .Some(d1_val) } else { .None },
+                    total: if has_d2 { .Some(d2_val) } else { .None },
+                },
+                raw: s[pos..end_pos].clone(),
+            })
+            return .Some(InlineMatch { id, next_pos: end_pos })
+        }
+    }
+    .None
+}
+
+/// Parses an Org entity `\NAME`, `\NAME{}`, or `\_   ` (1..=20 spaces).
+priv fn parse_entity(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 2u64 > n || s.byte(pos) != '\\' {
+        return .None
+    }
+    // Template 2: `\_` followed by 1..=20 spaces
+    if s.byte(pos + 1u64) == '_' {
+        let i: u64 = pos + 2u64
+        let count: u64 = 0u64
+        while i < n && s.byte(i) == ' ' && count < 20u64 {
+            i += 1u64
+            count += 1u64
+        }
+        if count >= 1u64 {
+            if lookup_space_entity(count) is .Some(info) {
+                let id: u64 = doc.alloc_inline(.Entity {
+                    name: info.name,
+                    html: info.html,
+                    utf8: info.utf8,
+                    latex: info.latex,
+                    raw: s[pos..i].clone(),
+                })
+                return .Some(InlineMatch { id, next_pos: i })
+            }
+        }
+        return .None
+    }
+
+    // Template 1: `\NAME` or `\NAME{}`
+    let name_start: u64 = pos + 1u64
+    let i: u64 = name_start
+    while i < n && std.text.is_ascii_alnum(s.byte(i)) {
+        i += 1u64
+    }
+    if i == name_start {
+        return .None
+    }
+    let name: view str = s[name_start..i]
+    let .Some(info) = lookup_entity(name) else {
+        return .None
+    }
+    if i + 1u64 < n && s.byte(i) == '{' && s.byte(i + 1u64) == '}' {
+        let end_pos: u64 = i + 2u64
+        let id: u64 = doc.alloc_inline(.Entity {
+            name: info.name,
+            html: info.html,
+            utf8: info.utf8,
+            latex: info.latex,
+            raw: s[pos..end_pos].clone(),
+        })
+        return .Some(InlineMatch { id, next_pos: end_pos })
+    }
+    if i < n && std.text.is_ascii_alpha(s.byte(i)) {
+        return .None
+    }
+    let id: u64 = doc.alloc_inline(.Entity {
+        name: info.name,
+        html: info.html,
+        utf8: info.utf8,
+        latex: info.latex,
+        raw: s[pos..i].clone(),
+    })
+    .Some(InlineMatch { id, next_pos: i })
+}
+
+/// Parses `$...$` or `$$...$$` LaTeX fragments.
+priv fn parse_latex_dollar(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 2u64 > n || s.byte(pos) != '$' {
+        return .None
+    }
+
+    // Display math `$$...$$`
+    if s.byte(pos + 1u64) == '$' {
+        let start: u64 = pos + 2u64
+        if start >= n {
+            return .None
+        }
+        let close: u64 = s.find_from("$$$$", start) catch { NotFound => return .None }
+        if close == start {
+            return .None
+        }
+        let end_pos: u64 = close + 2u64
+        let id: u64 = doc.alloc_inline(.LatexFragment {
+            kind: .DisplayDollar,
+            content: s[start..close].clone(),
+            raw: s[pos..end_pos].clone(),
+        })
+        return .Some(InlineMatch { id, next_pos: end_pos })
+    }
+
+    // Inline math `$...$`
+    let start: u64 = pos + 1u64
+    let first: u8 = s.byte(start)
+    if first == '\r'
+        || first == '\n'
+        || first == ' '
+        || first == '\t'
+        || first == '.'
+        || first == ','
+        || first == ';'
+        || first == '$'
+    {
+        return .None
+    }
+
+    let i: u64 = start
+    while i < n && s.byte(i) != '$' {
+        i += 1u64
+    }
+    if i <= start || i >= n {
+        return .None
+    }
+    let last: u8 = s.byte(i - 1u64)
+    if last == '\r'
+        || last == '\n'
+        || last == ' '
+        || last == '\t'
+        || last == '.'
+        || last == ','
+        || last == '$'
+    {
+        return .None
+    }
+    let end_pos: u64 = i + 1u64
+    if end_pos < n {
+        let post: u8 = s.byte(end_pos)
+        if post != ')'
+            && post != '}'
+            && post != ']'
+            && post != '\''
+            && post != '"'
+            && post != ' '
+            && post != '\t'
+            && post != '\r'
+            && post != '\n'
+            && post != '.'
+            && post != ','
+            && post != ';'
+            && post != ':'
+            && post != '!'
+            && post != '?'
+            && post != '-'
+        {
+            return .None
+        }
+    }
+    let id: u64 = doc.alloc_inline(.LatexFragment {
+        kind: .InlineDollar,
+        content: s[start..i].clone(),
+        raw: s[pos..end_pos].clone(),
+    })
+    .Some(InlineMatch { id, next_pos: end_pos })
+}
+
+/// Parses `\(...\)`, `\[...\]`, and `\cmd{...}` / `\cmd[...]` LaTeX fragments.
+priv fn parse_latex_backslash(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 2u64 > n || s.byte(pos) != '\\' {
+        return .None
+    }
+    let b1: u8 = s.byte(pos + 1u64)
+
+    // `\(...\)`
+    if b1 == '(' {
+        let start: u64 = pos + 2u64
+        let close: u64 = s.find_from("\\)", start) catch { NotFound => return .None }
+        let end_pos: u64 = close + 2u64
+        let id: u64 = doc.alloc_inline(.LatexFragment {
+            kind: .InlineParen,
+            content: s[start..close].clone(),
+            raw: s[pos..end_pos].clone(),
+        })
+        return .Some(InlineMatch { id, next_pos: end_pos })
+    }
+
+    // `\[...\]`
+    if b1 == '[' {
+        let start: u64 = pos + 2u64
+        let close: u64 = s.find_from("\\]", start) catch { NotFound => return .None }
+        let end_pos: u64 = close + 2u64
+        let id: u64 = doc.alloc_inline(.LatexFragment {
+            kind: .DisplayBracket,
+            content: s[start..close].clone(),
+            raw: s[pos..end_pos].clone(),
+        })
+        return .Some(InlineMatch { id, next_pos: end_pos })
+    }
+
+    // `\NAME{...}` or `\NAME[...]`
+    if !std.text.is_ascii_alpha(b1) {
+        return .None
+    }
+    let i: u64 = pos + 1u64
+    while i < n && std.text.is_ascii_alpha(s.byte(i)) {
+        i += 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let open_b: u8 = s.byte(i)
+    if open_b == '{' {
+        let content_start: u64 = i + 1u64
+        let j: u64 = content_start
+        while j < n {
+            let c: u8 = s.byte(j)
+            if c == '}' {
+                break
+            }
+            if c == '{' || c == '\r' || c == '\n' {
+                return .None
+            }
+            j += 1u64
+        }
+        if j == content_start || j >= n || s.byte(j) != '}' {
+            return .None
+        }
+        let end_pos: u64 = j + 1u64
+        let id: u64 = doc.alloc_inline(.LatexFragment {
+            kind: .Command,
+            content: s[content_start..j].clone(),
+            raw: s[pos..end_pos].clone(),
+        })
+        return .Some(InlineMatch { id, next_pos: end_pos })
+    }
+    if open_b == '[' {
+        let content_start: u64 = i + 1u64
+        let j: u64 = content_start
+        while j < n {
+            let c: u8 = s.byte(j)
+            if c == ']' {
+                break
+            }
+            if c == '{' || c == '}' || c == '[' || c == '\r' || c == '\n' {
+                return .None
+            }
+            j += 1u64
+        }
+        if j == content_start || j >= n || s.byte(j) != ']' {
+            return .None
+        }
+        let end_pos: u64 = j + 1u64
+        let id: u64 = doc.alloc_inline(.LatexFragment {
+            kind: .Command,
+            content: s[content_start..j].clone(),
+            raw: s[pos..end_pos].clone(),
+        })
+        return .Some(InlineMatch { id, next_pos: end_pos })
+    }
+    .None
+}
+
+/// Parses an Org explicit line break `\\` followed by optional spaces/tabs and EOL or EOF.
+priv fn parse_line_break(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 2u64 > n || s.byte(pos) != '\\' || s.byte(pos + 1u64) != '\\' {
+        return .None
+    }
+    let i: u64 = pos + 2u64
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1u64
+    }
+    if i == n {
+        let id: u64 = doc.alloc_inline(.LineBreak)
+        return .Some(InlineMatch { id, next_pos: i })
+    }
+    if s.byte(i) == '\n' {
+        let id: u64 = doc.alloc_inline(.LineBreak)
+        return .Some(InlineMatch { id, next_pos: i + 1u64 })
+    }
+    if s.byte(i) == '\r' {
+        let next: u64 = if i + 1u64 < n && s.byte(i + 1u64) == '\n' { i + 2u64 } else { i + 1u64 }
+        let id: u64 = doc.alloc_inline(.LineBreak)
+        return .Some(InlineMatch { id, next_pos: next })
+    }
+    .None
+}
+
+/// Parses subscript (`_...`) or superscript (`^...`).
+priv fn parse_sub_or_sup(
+    mut doc: Document,
+    s: str,
+    pos: u64,
+    is_sup: bool,
+    mode: UseSubSuperscript,
+    depth: u64,
+) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 2u64 > n {
+        return .None
+    }
+    let p: u64 = pos + 1u64
+    let b1: u8 = s.byte(p)
+
+    // Braced form: `_{...}` / `^{...}` with balanced curly braces
+    if b1 == '{' {
+        let inner_start: u64 = p + 1u64
+        let j: u64 = inner_start
+        let pairs: u64 = 1u64
+        while j < n {
+            let ch: u8 = s.byte(j)
+            if ch == '{' {
+                pairs += 1u64
+            } else if ch == '}' {
+                pairs -= 1u64
+                if pairs == 0u64 {
+                    let children: Vec<u64> =
+                        parse_inlines_depth(mut doc, s[inner_start..j], .Standard, depth + 1u64)
+                    let id: u64 = if is_sup {
+                        doc.alloc_inline(.Superscript { children, braced: true })
+                    } else {
+                        doc.alloc_inline(.Subscript { children, braced: true })
+                    }
+                    return .Some(InlineMatch { id, next_pos: j + 1u64 })
+                }
+            }
+            j += 1u64
+        }
+        return .None
+    }
+
+    if mode is .Brace {
+        return .None
+    }
+
+    // Star form: `_*` / `^*`
+    if b1 == '*' {
+        let tid: u64 = doc.alloc_inline(.Text("*"))
+        let id: u64 = if is_sup {
+            doc.alloc_inline(.Superscript { children: [tid], braced: false })
+        } else {
+            doc.alloc_inline(.Subscript { children: [tid], braced: false })
+        }
+        return .Some(InlineMatch { id, next_pos: p + 1u64 })
+    }
+
+    // Bare form: `[+-]?[alnum,\\.]+` ending in alphanumeric
+    let start: u64 = p
+    let i: u64 = p
+    if b1 == '+' || b1 == '-' {
+        i += 1u64
+    }
+    let body_start: u64 = i
+    let last_was_alnum: bool = false
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if std.text.is_alphanumeric(d.c) {
+            last_was_alnum = true
+            i += d.len
+        } else if d.len == 1u64 && (s.byte(i) == ',' || s.byte(i) == '.' || s.byte(i) == '\\') {
+            last_was_alnum = false
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == body_start || !last_was_alnum {
+        return .None
+    }
+    let tid: u64 = doc.alloc_inline(.Text(s[start..i].clone()))
+    let id: u64 = if is_sup {
+        doc.alloc_inline(.Superscript { children: [tid], braced: false })
+    } else {
+        doc.alloc_inline(.Subscript { children: [tid], braced: false })
+    }
+    .Some(InlineMatch { id, next_pos: i })
+}
+
+/// Parses an Org macro `{{{name}}}` or `{{{name(arg1, arg2)}}}`.
+priv fn parse_macro(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 7u64 > n || !std.text.matches_at(s, pos, "{{{") {
+        return .None
+    }
+    let name_start: u64 = pos + 3u64
+    if !std.text.is_ascii_alpha(s.byte(name_start)) {
+        return .None
+    }
+    let i: u64 = name_start + 1u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let name: str = s[name_start..i].clone()
+    if std.text.matches_at(s, i, "}}}") {
+        let id: u64 = doc.alloc_inline(.Macro { name, args: [], raw_args: .None })
+        return .Some(InlineMatch { id, next_pos: i + 3u64 })
+    }
+    if i < n && s.byte(i) == '(' {
+        let arg_start: u64 = i + 1u64
+        let close: u64 = s.find_from(")}}}", arg_start) catch { NotFound => return .None }
+        let raw_args: str = s[arg_start..close].clone()
+        let parsed_args: Vec<str> = split_macro_args(raw_args)
+        let id: u64 = doc.alloc_inline(.Macro {
+            name,
+            args: parsed_args,
+            raw_args: .Some(raw_args),
+        })
+        return .Some(InlineMatch { id, next_pos: close + 4u64 })
+    }
+    .None
+}
+
+/// Splits Org macro arguments on unescaped `,` (unescaping `\,` -> `,`).
+priv fn split_macro_args(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: std.text.Builder = std.text.Builder.new()
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == '\\' && i + 1u64 < n && raw.byte(i + 1u64) == ',' {
+            cur.push_byte(',')
+            i += 2u64
+            continue
+        }
+        if raw.byte(i) == ',' {
+            let piece: str = cur.finish()
+            out.push(piece.trim())
+            cur = std.text.Builder.new()
+            i += 1u64
+            continue
+        }
+        let d: std.text.Decoded = std.text.decode_char(raw, i)
+        cur.push_char(d.c)
+        i += d.len
+    }
+    let last: str = cur.finish()
+    out.push(last.trim())
+    out
+}
+
+/// Parses a dedicated target `<<target>>`.
+priv fn parse_target(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 5u64 > n || !std.text.matches_at(s, pos, "<<") {
+        return .None
+    }
+    let start: u64 = pos + 2u64
+    if s.byte(start) == ' ' || s.byte(start) == '<' {
+        return .None
+    }
+    let i: u64 = start
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '>' {
+            break
+        }
+        if b == '<' || b == '\n' || b == '\r' {
+            return .None
+        }
+        i += 1u64
+    }
+    if i == start || i + 1u64 >= n || s.byte(i) != '>' || s.byte(i + 1u64) != '>' {
+        return .None
+    }
+    if s.byte(i - 1u64) == ' ' {
+        return .None
+    }
+    let id: u64 = doc.alloc_inline(.Target(s[start..i].clone()))
+    .Some(InlineMatch { id, next_pos: i + 2u64 })
+}
+
+/// Parses a radio target `<<<target>>>` with minimal inner objects.
+priv fn parse_radio_target(
+    mut doc: Document,
+    s: str,
+    pos: u64,
+    depth: u64,
+) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 7u64 > n || !std.text.matches_at(s, pos, "<<<") {
+        return .None
+    }
+    let start: u64 = pos + 3u64
+    if s.byte(start) == ' ' || s.byte(start) == '<' {
+        return .None
+    }
+    let i: u64 = start
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '>' {
+            break
+        }
+        if b == '<' || b == '\n' || b == '\r' {
+            return .None
+        }
+        i += 1u64
+    }
+    if i == start || i + 2u64 >= n || !std.text.matches_at(s, i, ">>>") {
+        return .None
+    }
+    if s.byte(i - 1u64) == ' ' {
+        return .None
+    }
+    let children: Vec<u64> = parse_inlines_depth(mut doc, s[start..i], .Minimal, depth + 1u64)
+    let id: u64 = doc.alloc_inline(.RadioTarget { children })
+    .Some(InlineMatch { id, next_pos: i + 3u64 })
+}
+
+/// Parses an export snippet `@@backend:value@@`.
+priv fn parse_snippet(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 6u64 > n || s.byte(pos) != '@' || s.byte(pos + 1u64) != '@' {
+        return .None
+    }
+    let name_start: u64 = pos + 2u64
+    let i: u64 = name_start
+    while i < n && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '-') {
+        i += 1u64
+    }
+    if i == name_start || i >= n || s.byte(i) != ':' {
+        return .None
+    }
+    let val_start: u64 = i + 1u64
+    let close: u64 = s.find_from("@@", val_start) catch { NotFound => return .None }
+    let id: u64 = doc.alloc_inline(.Snippet {
+        backend: s[name_start..i].clone(),
+        value: s[val_start..close].clone(),
+    })
+    .Some(InlineMatch { id, next_pos: close + 2u64 })
+}
+
+/// Parses an inline Babel source block `src_lang[options]{body}`.
+priv fn parse_inline_src(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 7u64 > n || !std.text.matches_at(s, pos, "src_") {
+        return .None
+    }
+    let lang_start: u64 = pos + 4u64
+    let i: u64 = lang_start
+    while i < n {
+        let b: u8 = s.byte(i)
+        if std.text.is_ascii_space(b) || b == '[' || b == '{' {
+            break
+        }
+        i += 1u64
+    }
+    if i == lang_start || i >= n {
+        return .None
+    }
+    let language: str = s[lang_start..i].clone()
+    let options: Option<str> = .None
+    if s.byte(i) == '[' {
+        let opt_start: u64 = i + 1u64
+        let j: u64 = opt_start
+        while j < n && s.byte(j) != ']' && s.byte(j) != '\n' {
+            j += 1u64
+        }
+        if j >= n || s.byte(j) != ']' {
+            return .None
+        }
+        options = .Some(s[opt_start..j].clone())
+        i = j + 1u64
+    }
+    if i >= n || s.byte(i) != '{' {
+        return .None
+    }
+    let body_start: u64 = i + 1u64
+    let k: u64 = body_start
+    while k < n && s.byte(k) != '}' && s.byte(k) != '\n' {
+        k += 1u64
+    }
+    if k >= n || s.byte(k) != '}' {
+        return .None
+    }
+    let id: u64 = doc.alloc_inline(.InlineSrc {
+        language,
+        options,
+        body: s[body_start..k].clone(),
+    })
+    .Some(InlineMatch { id, next_pos: k + 1u64 })
+}
+
+/// Parses an inline Babel call `call_name[inside](args)[end]`.
+priv fn parse_inline_call(mut doc: Document, s: str, pos: u64) -> Option<InlineMatch> {
+    let n: u64 = s.len()
+    if pos + 8u64 > n || !std.text.matches_at(s, pos, "call_") {
+        return .None
+    }
+    let name_start: u64 = pos + 5u64
+    let i: u64 = name_start
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '[' || b == '(' || b == ')' || b == '\n' || b == '\r' {
+            break
+        }
+        i += 1u64
+    }
+    if i == name_start || i >= n {
+        return .None
+    }
+    let name: str = s[name_start..i].clone()
+    let inside_header: Option<str> = .None
+    if s.byte(i) == '[' {
+        let h_start: u64 = i + 1u64
+        let j: u64 = h_start
+        while j < n && s.byte(j) != ']' && s.byte(j) != '\n' {
+            j += 1u64
+        }
+        if j >= n || s.byte(j) != ']' {
+            return .None
+        }
+        inside_header = .Some(s[h_start..j].clone())
+        i = j + 1u64
+    }
+    if i >= n || s.byte(i) != '(' {
+        return .None
+    }
+    let arg_start: u64 = i + 1u64
+    let k: u64 = arg_start
+    while k < n && s.byte(k) != ')' && s.byte(k) != '\n' {
+        k += 1u64
+    }
+    if k >= n || s.byte(k) != ')' {
+        return .None
+    }
+    let arguments: str = s[arg_start..k].clone()
+    i = k + 1u64
+    let end_header: Option<str> = .None
+    if i < n && s.byte(i) == '[' {
+        let eh_start: u64 = i + 1u64
+        let m: u64 = eh_start
+        while m < n && s.byte(m) != ']' && s.byte(m) != '\n' {
+            m += 1u64
+        }
+        if m < n && s.byte(m) == ']' {
+            end_header = .Some(s[eh_start..m].clone())
+            i = m + 1u64
+        }
+    }
+    let id: u64 = doc.alloc_inline(.InlineCall {
+        name,
+        inside_header,
+        arguments,
+        end_header,
+    })
+    .Some(InlineMatch { id, next_pos: i })
+}

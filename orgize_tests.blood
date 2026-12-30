@@ -1,0 +1,749 @@
+/// Comprehensive unit, integration, and upstream-ported test suite for `orgize`.
+namespace orgize
+
+/// Helper extracting tags of the first headline in `src`.
+priv fn first_headline_tags(src: str) -> Vec<str> {
+    let d: Document = parse(src)
+    d.headlines()[0u64].tags.clone()
+}
+
+test "headlines: hierarchy, levels, non-headlines, and empty docs" {
+    let empty: Document = parse("")
+    assert empty.headlines().len() == 0u64
+    assert empty.preamble_blocks.is_empty()
+    assert empty.to_html() == "<main></main>"
+
+    let ws_only: Document = parse("\n  \n\n")
+    assert ws_only.headlines().len() == 0u64
+    assert ws_only.preamble_blocks.is_empty()
+
+    let doc: Document = parse(
+        "Preamble text\n* Heading 1\nSection 1\n** Heading 1.1\nSection 1.1\n*** Heading 1.1.1\n* Heading 2\nSection 2\n"
+    )
+    assert doc.preamble_blocks.len() == 1u64
+    assert doc.top_headlines.len() == 2u64
+    assert doc.headlines().len() == 4u64
+    assert doc.headlines()[0u64].level == 1u64
+    assert doc.headlines()[0u64].title_raw == "Heading 1"
+    assert doc.headlines()[0u64].children.len() == 1u64
+    assert doc.headlines()[0u64].children[0u64] == 1u64
+    assert doc.headlines()[1u64].level == 2u64
+    assert doc.headlines()[1u64].parent == .Some(0u64)
+    assert doc.headlines()[2u64].level == 3u64
+    assert doc.headlines()[2u64].parent == .Some(1u64)
+    assert doc.headlines()[3u64].level == 1u64
+    assert doc.headlines()[3u64].parent == .None
+
+    // Non-headlines: no space after stars, leading space, tab after stars
+    let non: Document = parse("*no-space\n * indented\n**\ttab\n**\n")
+    assert non.headlines().len() == 0u64
+    assert non.preamble_blocks.len() >= 1u64
+}
+
+test "headlines: TODO/DONE, custom config, in-buffer #+TODO and #+SEQ_TODO" {
+    let doc: Document = parse("* TODO Write parser\n* DONE Ship release\n* Plain note\n")
+    assert doc.todos().len() == 2u64
+    assert doc.open_todos().len() == 1u64
+    assert doc.headlines()[0u64].todo_keyword == .Some("TODO")
+    assert doc.headlines()[0u64].is_todo()
+    assert !doc.headlines()[0u64].is_done()
+    assert doc.headlines()[1u64].todo_keyword == .Some("DONE")
+    assert doc.headlines()[1u64].is_done()
+    assert doc.headlines()[2u64].todo_keyword == .None
+
+    // Custom ParseConfig
+    let cfg: ParseConfig = ParseConfig.with_todo_keywords(["NEXT", "WAITING"], ["DONE", "CANCELLED"])
+    let custom: Document = parse_with("* NEXT Implement AST\n* WAITING Review\n* CANCELLED Old idea\n", move cfg)
+    assert custom.todos().len() == 3u64
+    assert custom.open_todos().len() == 2u64
+    assert custom.headlines()[0u64].todo_keyword == .Some("NEXT")
+    assert custom.headlines()[1u64].todo_keyword == .Some("WAITING")
+    assert custom.headlines()[2u64].todo_keyword == .Some("CANCELLED")
+    assert custom.headlines()[2u64].is_done()
+
+    // In-buffer #+TODO: and #+SEQ_TODO: with fast-selection keys
+    let inbuf: Document = parse(
+        "#+TODO: TODO(t) NEXT(n) WAITING(w@/!) | DONE(d!) CANCELLED(c@)\n* NEXT Task A\n* WAITING Task B\n* CANCELLED Task C\n"
+    )
+    assert inbuf.todos().len() == 3u64
+    assert inbuf.open_todos().len() == 2u64
+    assert inbuf.headlines()[0u64].todo_keyword == .Some("NEXT")
+    assert inbuf.headlines()[1u64].todo_keyword == .Some("WAITING")
+    assert inbuf.headlines()[2u64].todo_keyword == .Some("CANCELLED")
+    assert inbuf.headlines()[2u64].is_done()
+
+    // In-buffer #+SEQ_TODO: without pipe (last word is DONE)
+    let no_pipe: Document = parse("#+SEQ_TODO: DRAFT REVIEW PUBLISHED\n* REVIEW Paper\n* PUBLISHED Book\n")
+    assert no_pipe.headlines()[0u64].is_todo()
+    assert no_pipe.headlines()[1u64].is_done()
+}
+
+test "headlines: priorities, COMMENT keyword, tags, upstream issue 15/16, and tag inheritance" {
+    let doc: Document = parse(
+        "#+FILETAGS: :project:2026:\n* TODO [#A] Root task :work:urgent:\n** DONE [#B] Child task :dev:\n** [#破] Unicode priority :余: :破:\n* COMMENT Secret heading :ARCHIVE:\n"
+    )
+    assert doc.headlines().len() == 4u64
+
+    let h0: view Headline = doc.headlines()[0u64]
+    assert h0.priority == .Some("A")
+    assert h0.title_raw == "Root task"
+    assert h0.tags == ["work", "urgent"]
+    assert !h0.commented
+
+    let h1: view Headline = doc.headlines()[1u64]
+    assert h1.priority == .Some("B")
+    assert h1.tags == ["dev"]
+    assert doc.effective_tags(1u64, false) == ["dev"]
+    assert doc.effective_tags(1u64, true) == ["project", "2026", "work", "urgent", "dev"]
+
+    let h2: view Headline = doc.headlines()[2u64]
+    assert h2.priority == .Some("破")
+    assert h2.tags == ["余", "破"]
+
+    let h3: view Headline = doc.headlines()[3u64]
+    assert h3.commented
+    assert h3.title_raw == "Secret heading"
+    assert h3.is_archived()
+
+    // Upstream issue 15/16 invalid tags must NOT parse as tags
+    assert first_headline_tags("* a ::").is_empty()
+    assert first_headline_tags("* a : :").is_empty()
+    assert first_headline_tags("* a :(:").is_empty()
+    assert first_headline_tags("* a :a: :").is_empty()
+    assert first_headline_tags("* a :a :").is_empty()
+    assert first_headline_tags("* a a:").is_empty()
+    assert first_headline_tags("* a :a").is_empty()
+
+    // Upstream valid special-character tags
+    assert first_headline_tags("* a \t:_:") == ["_"]
+    assert first_headline_tags("* a \t :@:") == ["@"]
+    assert first_headline_tags("* a :#:") == ["#"]
+    assert first_headline_tags("* a\t :%:") == ["%"]
+    assert first_headline_tags("* [#A] :::::a2%:") == ["a2%"]
+}
+
+test "planning, timestamps (active, inactive, ranges, repeaters, delays, diary), and CLOCK" {
+    let doc: Document = parse(
+        "* TODO Ship orgize\nSCHEDULED: <2026-12-30 Wed 14:30 +1w -2d> DEADLINE: <2026-12-31 Thu --1d> CLOSED: [2026-12-30 Wed 18:00]\n:LOGBOOK:\nCLOCK: [2026-12-30 Wed 10:00]--[2026-12-30 Wed 11:30] =>  1:30\nCLOCK: [2026-12-30 Wed 14:00]\n:END:\n"
+    )
+    let h: view Headline = doc.headlines()[0u64]
+    let .Some(sched) = h.scheduled() else { assert false }
+    assert sched.is_active()
+    assert !sched.is_range()
+    let .Some(st) = sched.start else { assert false }
+    assert st.year == 2026u16
+    assert st.month == 12u8
+    assert st.day == 30u8
+    assert st.dayname == .Some("Wed")
+    assert st.hour == .Some(14u8)
+    assert st.minute == .Some(30u8)
+    assert sched.repeater() == .Some(Repeater { kind: .Cumulate, value: 1u32, unit: .Week })
+    assert sched.delay() == .Some(Delay { kind: .All, value: 2u32, unit: .Day })
+
+    let .Some(dl) = h.deadline() else { assert false }
+    assert dl.is_active()
+    assert dl.delay() == .Some(Delay { kind: .First, value: 1u32, unit: .Day })
+
+    let .Some(cl) = h.closed() else { assert false }
+    assert cl.is_inactive()
+
+    // Clocks collected from :LOGBOOK:
+    assert h.clocks.len() == 2u64
+    assert h.clocks[0u64].timestamp.is_range()
+    assert h.clocks[0u64].duration == .Some("1:30")
+    assert h.clocks[0u64].duration_minutes == .Some(90u64)
+    assert h.clocks[1u64].duration == .None
+
+    // Time ranges, multi-repeaters, diary timestamps
+    let .Some(tr) = parse_timestamp("<2026-12-30 Wed 10:00-11:30 ++2d -3h>") else { assert false }
+    assert tr.is_active()
+    assert tr.is_range()
+    assert tr.repeater() == .Some(Repeater { kind: .CatchUp, value: 2u32, unit: .Day })
+    assert tr.delay() == .Some(Delay { kind: .All, value: 3u32, unit: .Hour })
+    let .Some(tr_end) = tr.end else { assert false }
+    assert tr_end.hour == .Some(11u8)
+    assert tr_end.minute == .Some(30u8)
+
+    let .Some(mr) = parse_timestamp("[2003-09-16 09:09 .+10d +1w]") else { assert false }
+    assert mr.is_inactive()
+    assert mr.repeaters.len() == 2u64
+    assert mr.repeaters[0u64] == Repeater { kind: .Restart, value: 10u32, unit: .Day }
+    assert mr.repeaters[1u64] == Repeater { kind: .Cumulate, value: 1u32, unit: .Week }
+
+    let .Some(dr) = parse_timestamp("<%%(org-calendar-holiday)>") else { assert false }
+    assert dr.is_diary()
+    assert dr.diary == .Some("org-calendar-holiday")
+    assert dr.to_org() == "<%%(org-calendar-holiday)>"
+}
+
+test "property drawers, :KEY+: append, inheritance, custom drawers, and unclosed drawers" {
+    let doc: Document = parse(
+        ":PROPERTIES:\n:ID: file-root\n:CATEGORY: docs\n:END:\n\n* Heading\n:PROPERTIES:\n:CUSTOM_ID: sec-1\n:header-args:clojure: :session *clj*\n:TAGS_EXTRA: one\n:TAGS_EXTRA+: two\n:END:\n:NOTES:\nInside a *custom* drawer.\n:END:\n** Child\n:SPAGHETTI:\nUnclosed drawer becomes paragraph.\n"
+    )
+    assert doc.file_properties.len() == 2u64
+    assert doc.headline_property(0u64, "CUSTOM_ID", false) == .Some("sec-1")
+    assert doc.headline_property(0u64, "custom_id", false) == .Some("sec-1")
+    assert doc.headline_property(0u64, "header-args:clojure", false) == .Some(":session *clj*")
+    assert doc.headline_property(0u64, "TAGS_EXTRA", false) == .Some("one two")
+    // Child inherits from parent and file_properties
+    assert doc.headline_property(1u64, "CUSTOM_ID", true) == .Some("sec-1")
+    assert doc.headline_property(1u64, "CATEGORY", true) == .Some("docs")
+    assert doc.headline_property(1u64, "CATEGORY", false) == .None
+
+    // Custom drawer `:NOTES:`
+    let h0_blocks: [u64] = doc.headlines()[0u64].section_blocks.view_of()
+    assert h0_blocks.len() == 1u64
+    if doc.blocks[h0_blocks[0u64]] is .Drawer { name, blocks, .. } {
+        assert name == "NOTES"
+        assert blocks.len() == 1u64
+    } else {
+        assert false
+    }
+
+    // Unclosed `:SPAGHETTI:` falls back to paragraph (upstream issue #9)
+    let h1_blocks: [u64] = doc.headlines()[1u64].section_blocks.view_of()
+    assert h1_blocks.len() == 1u64
+    assert doc.blocks[h1_blocks[0u64]] is .Paragraph { .. }
+}
+
+test "keywords, affiliated keywords, and Babel/greater/lesser/dynamic blocks with comma unescaping" {
+    let doc: Document = parse(
+        "#+TITLE: Orgize Guide\n#+AUTHOR: Leo Alonso\n#+DATE: 2026-12-30\n\n#+NAME: hello-block\n#+CAPTION[Short]: Full caption\n#+ATTR_HTML: :class code-box\n#+begin_src javascript -n 20 -r :var n=0 :tangle yes\nconsole.log(n);\n,* escaped star\n,#+escaped keyword\n,,* double comma\n#+end_src\n\n#+BEGIN_QUOTE\nQuoted *wisdom*.\n#+END_QUOTE\n\n#+BEGIN_VERSE\nLine one\nLine two\n#+END_VERSE\n\n#+BEGIN_CENTER\nCentered text\n#+END_CENTER\n\n#+BEGIN_EXAMPLE\n,* literal headline\n,#+BEGIN_SRC\n#+END_EXAMPLE\n\n#+BEGIN_COMMENT\nHidden note\n#+END_COMMENT\n\n#+BEGIN_EXPORT html\n<div class=\"custom\">OK</div>\n#+END_EXPORT\n\n#+BEGIN_WARNING\nBe *careful*!\n#+END_WARNING\n\n#+BEGIN: clocktable :scope file\n| Head | Time |\n#+END:\n\n#+CALL: double(n=4)\n"
+    )
+    assert doc.title() == .Some("Orgize Guide")
+    assert doc.author() == .Some("Leo Alonso")
+    assert doc.date() == .Some("2026-12-30")
+
+    let cbs: Vec<CodeBlockInfo> = doc.code_blocks()
+    assert cbs.len() == 1u64
+    assert cbs[0u64].language == .Some("javascript")
+    assert cbs[0u64].switches == .Some("-n 20 -r")
+    assert cbs[0u64].parameters == .Some(":var n=0 :tangle yes")
+    assert cbs[0u64].content == "console.log(n);\n* escaped star\n#+escaped keyword\n,* double comma"
+    assert cbs[0u64].affiliated.len() == 3u64
+    assert cbs[0u64].affiliated[0u64].key == "NAME"
+    assert cbs[0u64].affiliated[0u64].value == "hello-block"
+    assert cbs[0u64].affiliated[1u64].key == "CAPTION"
+    assert cbs[0u64].affiliated[1u64].optional == .Some("Short")
+    assert cbs[0u64].affiliated[1u64].value == "Full caption"
+    assert cbs[0u64].affiliated[2u64].key == "ATTR_HTML"
+
+    // Verify block variants parsed
+    let saw_quote: bool = false
+    let saw_verse: bool = false
+    let saw_center: bool = false
+    let saw_example: bool = false
+    let saw_comment_blk: bool = false
+    let saw_export: bool = false
+    let saw_special: bool = false
+    let saw_dyn: bool = false
+    let saw_call: bool = false
+    for blk in doc.blocks {
+        match blk {
+            .QuoteBlock { blocks, .. } => {
+                assert blocks.len() == 1u64
+                saw_quote = true
+            },
+            .VerseBlock { raw, .. } => {
+                assert raw == "Line one\nLine two"
+                saw_verse = true
+            },
+            .CenterBlock { blocks, .. } => {
+                assert blocks.len() == 1u64
+                saw_center = true
+            },
+            .ExampleBlock { content, .. } => {
+                assert content == "* literal headline\n#+BEGIN_SRC"
+                saw_example = true
+            },
+            .CommentBlock { content, .. } => {
+                assert content == "Hidden note"
+                saw_comment_blk = true
+            },
+            .ExportBlock { backend, content, .. } => {
+                assert backend == "html"
+                assert content == "<div class=\"custom\">OK</div>"
+                saw_export = true
+            },
+            .SpecialBlock { name, blocks, .. } => {
+                assert name == "WARNING"
+                assert blocks.len() == 1u64
+                saw_special = true
+            },
+            .DynamicBlock { name, arguments, .. } => {
+                assert name == "clocktable"
+                assert arguments == .Some(":scope file")
+                saw_dyn = true
+            },
+            .BabelCall { value, .. } => {
+                assert value == "double(n=4)"
+                saw_call = true
+            },
+            _ => {},
+        }
+    }
+    assert saw_quote
+    assert saw_verse
+    assert saw_center
+    assert saw_example
+    assert saw_comment_blk
+    assert saw_export
+    assert saw_special
+    assert saw_dyn
+    assert saw_call
+
+    // Affiliated keyword followed by blank line falls back to standalone Keyword
+    let loose: Document = parse("#+ATTR_HTML: :width 300px\n#+CAPTION: abc\n\n[[./img/a.jpg]]")
+    assert loose.preamble_blocks.len() == 3u64
+    assert loose.blocks[loose.preamble_blocks[0u64]] is .Keyword(_)
+    assert loose.blocks[loose.preamble_blocks[1u64]] is .Keyword(_)
+    assert loose.blocks[loose.preamble_blocks[2u64]] is .Paragraph { .. }
+}
+
+test "tables: header detection, multi-tbody, inline cells, TBLFM, empty, and table.el" {
+    let t1: Document = parse("| *Name* | Score |\n|---+---|\n| Alice | 10 |\n|---+---|\n| Bob | 20 |\n#+TBLFM: @3$2=20\n")
+    assert t1.preamble_blocks.len() == 1u64
+    if t1.blocks[t1.preamble_blocks[0u64]] is .Table { rows, formulas, .. } {
+        assert t1.table_has_header(rows.view_of())
+        assert rows.len() == 5u64
+        assert formulas == ["@3$2=20"]
+    } else {
+        assert false
+    }
+    let html1: str = t1.to_html()
+    assert html1 == "<main><section><table><thead><tr><th><b>Name</b></th><th>Score</th></tr></thead><tbody><tr><td>Alice</td><td>10</td></tr></tbody><tbody><tr><td>Bob</td><td>20</td></tr></tbody></table></section></main>"
+
+    // Leading rule -> no header (matches upstream tests/html.rs)
+    let t2: Document = parse("|---+---|\n| 0 | 1 |\n| 2 | 3 |\n|---+---|\n")
+    assert t2.to_html() == "<main><section><table><tbody><tr><td>0</td><td>1</td></tr><tr><td>2</td><td>3</td></tr></tbody></table></section></main>"
+
+    // Rule-only table -> empty <table></table>
+    let t3: Document = parse("|---+---|\n|---+---|\n")
+    assert t3.to_html() == "<main><section><table></table></section></main>"
+
+    // Bare pipe rows (matches upstream tests/html.rs)
+    let t4: Document = parse("|\n|-\n|\n|-\n|\n")
+    assert t4.to_html() == "<main><section><table><thead><tr></tr></thead><tbody><tr></tr></tbody><tbody><tr></tr></tbody></table></section></main>"
+
+    // table.el ASCII table
+    let t5: Document = parse("  +---+\n  | a |\n  +---+\n")
+    assert t5.preamble_blocks.len() == 1u64
+    assert t5.blocks[t5.preamble_blocks[0u64]] is .TableEl { .. }
+}
+
+test "lists: unordered, ordered, counters, checkboxes, descriptive, nested, and embedded blocks" {
+    let doc: Document = parse(
+        "- [X] Top done\n  - [ ] Nested todo\n  - [-] Nested partial\n- [@5] Item five\n\n\n1. First\n2) Second\n\n+ *Term* :: Definition body\n+ Another :: Second def\n"
+    )
+    assert doc.preamble_blocks.len() == 3u64
+
+    // First list: unordered with nested list & checkboxes & counter
+    if doc.blocks[doc.preamble_blocks[0u64]] is .List { kind, items, .. } {
+        assert kind == .Unordered
+        assert items.len() == 2u64
+        let it0: view ListItem = doc.list_items[items[0u64]]
+        assert it0.checkbox == .Some(.Checked)
+        assert it0.blocks.len() == 2u64
+        if doc.blocks[it0.blocks[1u64]] is .List { kind: sub_kind, items: sub_items, .. } {
+            assert sub_kind == .Unordered
+            assert sub_items.len() == 2u64
+            assert doc.list_items[sub_items[0u64]].checkbox == .Some(.Unchecked)
+            assert doc.list_items[sub_items[1u64]].checkbox == .Some(.Partial)
+        } else {
+            assert false
+        }
+        assert doc.list_items[items[1u64]].counter == .Some("5")
+    } else {
+        assert false
+    }
+
+    // Second list: ordered
+    if doc.blocks[doc.preamble_blocks[1u64]] is .List { kind, items, .. } {
+        assert kind == .Ordered
+        assert items.len() == 2u64
+    } else {
+        assert false
+    }
+
+    // Third list: descriptive
+    if doc.blocks[doc.preamble_blocks[2u64]] is .List { kind, items, .. } {
+        assert kind == .Descriptive
+        assert items.len() == 2u64
+        assert doc.list_items[items[0u64]].has_tag
+        assert doc.plain_text(doc.list_items[items[0u64]].tag.view_of()) == "Term"
+    } else {
+        assert false
+    }
+
+    // Indentation inside an embedded block does NOT terminate list item (upstream list.rs test)
+    let emb: Document = parse("  1. item1\n    #+begin_example\nhello\n#+end_example\n")
+    assert emb.preamble_blocks.len() == 1u64
+    if emb.blocks[emb.preamble_blocks[0u64]] is .List { items, .. } {
+        assert items.len() == 1u64
+        assert emb.list_items[items[0u64]].blocks.len() == 2u64
+        assert emb.blocks[emb.list_items[items[0u64]].blocks[1u64]] is .ExampleBlock { .. }
+    } else {
+        assert false
+    }
+}
+
+test "other blocks: rule, fixed-width, comment, footnote def, and LaTeX environment" {
+    let doc: Document = parse(
+        "-----\n\n: line 1\n:\n: line 2\n\n# comment 1\n# comment 2\n\n[fn:1] See [[https://orgmode.org][Org]]\n\n\\begin{align*}\n2x - 5y &= 8 \\\\\n3x + 9y &= -12\n\\end{align*}\n"
+    )
+    assert doc.preamble_blocks.len() == 5u64
+    assert doc.blocks[doc.preamble_blocks[0u64]] is .Rule { .. }
+    if doc.blocks[doc.preamble_blocks[1u64]] is .FixedWidth { content, .. } {
+        assert content == "line 1\n\nline 2"
+    } else {
+        assert false
+    }
+    if doc.blocks[doc.preamble_blocks[2u64]] is .Comment { content, .. } {
+        assert content == "comment 1\ncomment 2"
+    } else {
+        assert false
+    }
+    if doc.blocks[doc.preamble_blocks[3u64]] is .FootnoteDef { label, .. } {
+        assert label == "1"
+    } else {
+        assert false
+    }
+    if doc.blocks[doc.preamble_blocks[4u64]] is .LatexEnvironment { name, .. } {
+        assert name == "align*"
+    } else {
+        assert false
+    }
+
+    // 4 hyphens is NOT a horizontal rule
+    let not_rule: Document = parse("----\n")
+    assert not_rule.blocks[not_rule.preamble_blocks[0u64]] is .Paragraph { .. }
+}
+
+test "inline objects: emphasis boundaries, links, angle links, footnotes, cookies, entities, math, sub/sup, macros, targets" {
+    // Emphasis + official Org PRE/POST boundary rules
+    let em: Document = parse("*bold*, /italic/,\n_underlined_, +struck+, =verbatim= and ~code~")
+    assert em.to_html() == "<main><section><p><b>bold</b>, <i>italic</i>,\n<u>underlined</u>, <s>struck</s>, <code>verbatim</code> and <code>code</code></p></section></main>"
+
+    // Invalid emphasis boundary cases must remain plain text (note: `* bold*` at col 0 is a headline!)
+    assert parse("*bold*a").to_html() == "<main><section><p>*bold*a</p></section></main>"
+    assert parse("*bold *").to_html() == "<main><section><p>*bold *</p></section></main>"
+    assert parse("a * bold*").to_html() == "<main><section><p>a * bold*</p></section></main>"
+    assert parse("* bold*").to_html() == "<main><section><h1>bold*</h1></section></main>"
+    assert parse("*b\nol\nd*").to_html() == "<main><section><p>*b\nol\nd*</p></section></main>"
+
+    // Links: bracket + description + protocols + image + angle links
+    let ldoc: Document = parse(
+        "Visit [[https://orgmode.org][*Org* Mode]], [[file:notes.org]], [[#custom-id]], [[id:abc-123]], <https://blood-lang.org>, and [[file:logo.png]]."
+    )
+    let links: Vec<LinkInfo> = ldoc.links()
+    assert links.len() == 6u64
+    assert links[0u64].protocol == .Https
+    assert links[0u64].has_description
+    assert links[0u64].description == "Org Mode"
+    assert links[1u64].protocol == .File
+    assert links[2u64].protocol == .CustomId
+    assert links[3u64].protocol == .Id
+    assert links[4u64].protocol == .Https
+    assert links[4u64].kind == .Angle
+    assert links[5u64].protocol == .File
+    let lhtml: str = ldoc.to_html()
+    assert lhtml.contains("<a href=\"https://orgmode.org\"><b>Org</b> Mode</a>")
+    assert lhtml.contains("<a href=\"https://blood-lang.org\">https://blood-lang.org</a>")
+    assert lhtml.contains("<img src=\"logo.png\"/>")
+
+    // Entities, LaTeX fragments, sub/superscripts, cookies, macros, targets, radio targets, line breaks, snippets, inline src/call
+    let rich: Document = parse(
+        "\\alpha \\rightarrow \\nbsp \\frac12{}test a_b x^{2} [1/3] [50%] {{{macro(1\\,a, 2)}}} <<tgt>> <<<\\beta>>> @@html:<em>@@hi@@html:</em>@@ src_rust{1+1} call_sq(4) aa\\\\\nbb $\\frac{1}{2}$ \\(e^{i\\pi}\\)"
+    )
+    let rhtml: str = rich.to_html()
+    assert rhtml.contains("&alpha;")
+    assert rhtml.contains("&rarr;")
+    assert rhtml.contains("&nbsp;")
+    assert rhtml.contains("&frac12;test")
+    assert rhtml.contains("a<sub>b</sub>")
+    assert rhtml.contains("x<sup>2</sup>")
+    assert rhtml.contains("<span class=\"cookie\">[1/3]</span>")
+    assert rhtml.contains("<span class=\"cookie\">[50%]</span>")
+    assert rhtml.contains("<a id=\"tgt\"></a>")
+    assert rhtml.contains("<em>hi</em>")
+    assert rhtml.contains("<code class=\"language-rust\">1+1</code>")
+    assert rhtml.contains("aa<br/>bb")
+    assert rhtml.contains("<span class=\"math\">$\\frac{1}{2}$</span>")
+    assert rhtml.contains("<span class=\"math\">\\(e^{i\\pi}\\)</span>")
+
+    // Check macro argument splitting unescaped `\,`
+    let saw_macro: bool = false
+    for inl in rich.inlines {
+        if inl is .Macro { name, args, .. } {
+            assert name == "macro"
+            assert args == ["1,a", "2"]
+            saw_macro = true
+        }
+    }
+    assert saw_macro
+
+    // Subscript/superscript `#+OPTIONS: ^:{}` and `^:nil`
+    let opt_brace: Document = parse("#+OPTIONS: ^:{}\na_b a_{b}")
+    assert opt_brace.to_html() == "<main><section><p>a_b a<sub>b</sub></p></section></main>"
+    let opt_nil: Document = parse("#+OPTIONS: ^:nil\na_b a_{b}")
+    assert opt_nil.to_html() == "<main><section><p>a_b a_{b}</p></section></main>"
+
+    // Footnote reference + inline footnote + footnote definition rendering
+    let fndoc: Document = parse("Text[fn:1] and more[fn:note:Inline ~code~].\n\n[fn:1] Named footnote body.\n")
+    let fnhtml: str = fndoc.to_html()
+    assert fnhtml.contains("<sup class=\"footref\"><a href=\"#fn-1\">1</a></sup>")
+    assert fnhtml.contains("<sup class=\"footref\"><a href=\"#fn-note\">note</a></sup>")
+    assert fnhtml.contains("<section class=\"footnotes\"><ol>")
+    assert fnhtml.contains("<li id=\"fn-1\"><p>Named footnote body.</p></li>")
+    assert fnhtml.contains("<li id=\"fn-note\"><p>Inline <code>code</code></p></li>")
+}
+
+test "HTML5 escaping, security options, and COMMENT headline filtering" {
+    let xss: Document = parse(
+        "* <script>alert('xss')</script>\n:PROPERTIES:\n:CUSTOM_ID: a\"b\n:END:\nText with & < > \" ' and @@html:<b>raw</b>@@\n\n#+BEGIN_EXPORT html\n<script>bad()</script>\n#+END_EXPORT\n\n* COMMENT Secret\nHidden body\n"
+    )
+    let safe_opts: HtmlOptions = HtmlOptions {
+        allow_raw_html: false,
+        ..HtmlOptions.default()
+    }
+    let safe_html: str = xss.to_html_with(safe_opts)
+    assert !safe_html.contains("<script>")
+    assert safe_html.contains("&lt;script&gt;alert(&apos;xss&apos;)&lt;/script&gt;")
+    assert safe_html.contains("id=\"a&quot;b\"")
+    assert safe_html.contains("&amp; &lt; &gt; &quot; &apos;")
+    assert !safe_html.contains("Hidden body")
+
+    // With include_commented: true, COMMENT headline appears
+    let with_cmt: HtmlOptions = HtmlOptions {
+        include_commented: true,
+        allow_raw_html: false,
+        ..HtmlOptions.default()
+    }
+    assert xss.to_html_with(with_cmt).contains("Hidden body")
+}
+
+test "to_org roundtrip and to_json validation with std.json.decode" {
+    let src: str = "#+TITLE: Demo Doc\n#+AUTHOR: Leo\n\n* TODO [#A] Build *orgize* :blood:parser:\nSCHEDULED: <2026-12-30 Wed 10:00 +1w>\n:PROPERTIES:\n:CUSTOM_ID: build-orgize\n:END:\n\nParagraph with [[https://example.com][link]] and ~code~.\n\n#+BEGIN_SRC rust\n,* not a heading\n,#+not a keyword\nfn main() {}\n#+END_SRC\n\n| Col A | Col B |\n|---+---|\n| 1 | 2 |\n\n- [X] Done item\n  - [ ] Sub item\n"
+    let doc1: Document = parse(src)
+    let org_out: str = doc1.to_org()
+    let doc2: Document = parse(org_out)
+
+    assert doc2.title() == doc1.title()
+    assert doc2.author() == doc1.author()
+    assert doc2.headlines().len() == doc1.headlines().len()
+    assert doc2.headlines()[0u64].todo_keyword == doc1.headlines()[0u64].todo_keyword
+    assert doc2.headlines()[0u64].priority == doc1.headlines()[0u64].priority
+    assert doc2.headlines()[0u64].tags == doc1.headlines()[0u64].tags
+    assert doc2.headlines()[0u64].scheduled() == doc1.headlines()[0u64].scheduled()
+    assert doc2.headlines()[0u64].property("CUSTOM_ID") == .Some("build-orgize")
+    assert doc2.code_blocks().len() == 1u64
+    assert doc2.code_blocks()[0u64].content == doc1.code_blocks()[0u64].content
+    assert doc2.links().len() == 1u64
+    assert doc2.links()[0u64].target == "https://example.com"
+
+    // Validate compact & pretty JSON via std.json.decode
+    let js: str = doc1.to_json()
+    let val: std.json.Value = std.json.decode<std.json.Value>(js)?
+    assert val.kind() == .Object
+    let pretty: str = doc1.to_json_pretty()?
+    let val2: std.json.Value = std.json.decode<std.json.Value>(pretty)?
+    assert val2.kind() == .Object
+}
+
+test "upstream parse.rs regressions, malformed inputs, and parse_bytes UTF-8 validation" {
+    let inputs: [str; 26] = [
+        "* / // a",
+        "\"* / // a\"",
+        "* * ** a",
+        "* 2020\n** December\n*** Experiment\nType A is marked with * and type B is marked with **.\n",
+        "* 2020\n:DRAWER:\n* ** a\n:END:",
+        "* * ** :a:",
+        "* * ** ",
+        "0. ",
+        "* \n0. ",
+        " * ",
+        " 0. ",
+        "\t* ",
+        "- ",
+        "- hello\n- ",
+        "- \n- hello",
+        "- hello\n- \n- world",
+        "* world\n- ",
+        "\u{000b}\u{0085}\u{00a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}",
+        "___\n",
+        "\n\n\n",
+        "\n*",
+        "\r-",
+        "6\r\n",
+        "|\n\u{000b}|",
+        "#+BEGIN_SRC rust\nunclosed code block",
+        "[fn::unclosed [bracket",
+    ]
+    for sample in inputs {
+        let doc: Document = parse(sample)
+        let _html: str = doc.to_html()
+        let _org: str = doc.to_org()
+        let js: str = doc.to_json()
+        let _parsed: std.json.Value = std.json.decode<std.json.Value>(js)?
+    }
+
+    // parse_bytes succeeds on valid UTF-8 and fails cleanly on invalid UTF-8
+    let ok_doc: Document = parse_bytes("* Hello\n")?
+    assert ok_doc.headlines().len() == 1u64
+    let bad_bytes: [u8; 3] = [0xffu8, 0xfeu8, 0x80u8]
+    let rejected: bool = try {
+        let _d: Document = parse_bytes(bad_bytes)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert rejected
+}
+
+test "HtmlOptions variations, heading clamp h6, checkboxes HTML, and escaped bracket links" {
+    let doc: Document = parse(
+        "******* Level 7 TODO [#A] Title :t1:t2:\n- [X] Checked\n- [ ] Unchecked\n- [-] Partial\n\nLink [[https://example.com/\\[1\\]][item]].\n"
+    )
+    let opts: HtmlOptions = HtmlOptions {
+        wrap_main: false,
+        include_commented: false,
+        include_todo_keywords: true,
+        include_priority: true,
+        include_tags: true,
+        include_footnotes: true,
+        allow_raw_html: false,
+    }
+    let html: str = doc.to_html_with(opts)
+    assert !html.starts_with("<main>")
+    assert html.contains("<h6>")
+    assert html.contains("<span class=\"tag\">t1</span>")
+    assert html.contains("<span class=\"tag\">t2</span>")
+    assert html.contains("<input type=\"checkbox\" disabled checked/>")
+    assert html.contains("<input type=\"checkbox\" disabled/>")
+    assert html.contains("<input type=\"checkbox\" disabled data-state=\"partial\"/>")
+    assert html.contains("<a href=\"https://example.com/[1]\">item</a>")
+
+    // Priority + TODO badges on a real TODO heading
+    let todo_doc: Document = parse("* TODO [#A] Urgent :ops:\n")
+    let todo_html: str = todo_doc.to_html_with(opts)
+    assert todo_html.contains("<span class=\"todo\">TODO</span> ")
+    assert todo_html.contains("<span class=\"priority\">[#A]</span> ")
+    assert todo_html.contains("<span class=\"tag\">ops</span>")
+}
+
+test "entities edge cases, subscripts/superscripts, LaTeX boundaries, and multiple #+TODO directives" {
+    // Entity boundary rules: `\alphaa` is NOT an entity, `\alpha{}a` IS an entity, `\_   ` is 3 en-spaces
+    let edoc: Document = parse("\\alphaa \\alpha{}a \\cent \\S \\poi \\_   x")
+    let ehtml: str = edoc.to_html()
+    assert ehtml.contains("\\alphaa")
+    assert ehtml.contains("&alpha;a")
+    assert ehtml.contains("&cent;")
+    assert ehtml.contains("&sect;")
+    assert ehtml.contains("\\poi")
+    assert ehtml.contains("&ensp;&ensp;&ensp;x")
+
+    // Subscript/superscript edge cases
+    let sdoc: Document = parse("a_* x^* a_+123 a_{b_{c}} a_ x^")
+    let shtml: str = sdoc.to_html()
+    assert shtml.contains("a<sub>*</sub>")
+    assert shtml.contains("x<sup>*</sup>")
+    assert shtml.contains("a<sub>+123</sub>")
+    assert shtml.contains("a<sub>b<sub>c</sub></sub>")
+
+    // Invalid LaTeX dollar fragments must remain plain text
+    assert parse("$$ LaTeX$$").to_html() == "<main><section><p>$$ LaTeX$$</p></section></main>"
+    assert parse("$$LaTeX $$").to_html() == "<main><section><p>$$LaTeX $$</p></section></main>"
+    assert parse("$$a.$$").to_html() == "<main><section><p>$$a.$$</p></section></main>"
+    assert parse("$$a$$a").to_html() == "<main><section><p>$$a$$a</p></section></main>"
+
+    // Multiple #+TODO: directives accumulate states
+    let mdoc: Document = parse(
+        "#+TODO: TODO NEXT | DONE\n#+TODO: BUG | FIXED WONTFIX\n* BUG Crash\n* WONTFIX Legacy\n* NEXT Feature\n"
+    )
+    assert mdoc.todos().len() == 3u64
+    assert mdoc.open_todos().len() == 2u64
+    assert mdoc.headlines()[0u64].is_todo()
+    assert mdoc.headlines()[1u64].is_done()
+    assert mdoc.headlines()[2u64].is_todo()
+}
+
+test "full to_org roundtrip across all block and inline constructs" {
+    let src: str = "#+TITLE: Complete Spec\n#+FILETAGS: :global:\n\n#+BEGIN_QUOTE\nA *quoted* /thought/.\n#+END_QUOTE\n\n#+BEGIN_VERSE\nRoses are red\nViolets are blue\n#+END_VERSE\n\n#+BEGIN_CENTER\nCentered\n#+END_CENTER\n\n#+BEGIN_EXAMPLE\n,* not headline\n#+END_EXAMPLE\n\n#+BEGIN_COMMENT\ninternal\n#+END_COMMENT\n\n#+BEGIN_EXPORT html\n<p>raw</p>\n#+END_EXPORT\n\n#+BEGIN_NOTE\nSpecial body\n#+END_NOTE\n\n#+BEGIN: clocktable :maxlevel 2\ncontents\n#+END:\n\n-----\n\n: fixed 1\n: fixed 2\n\n# a comment\n\n[fn:ref1] Footnote with [[https://orgmode.org][Org]]\n\n\\begin{equation}\nx = y + 1\n\\end{equation}\n\n#+CALL: fn(x=1)\n\n* DONE [#B] Finish :dev:\nCLOSED: [2026-12-30 Wed 20:00]\nCLOCK: [2026-12-30 Wed 18:00]--[2026-12-30 Wed 19:30] => 1:30\n\n+ *Key* :: Value with [fn:ref1] and <https://blood-lang.org>\n"
+    let d1: Document = parse(src)
+    let emitted: str = d1.to_org()
+    let d2: Document = parse(emitted)
+
+    assert d2.title() == .Some("Complete Spec")
+    assert d2.filetags == ["global"]
+    assert d2.headlines().len() == 1u64
+    assert d2.headlines()[0u64].is_done()
+    assert d2.headlines()[0u64].priority == .Some("B")
+    assert d2.headlines()[0u64].tags == ["dev"]
+    assert d2.headlines()[0u64].clocks.len() == 1u64
+    assert d2.headlines()[0u64].clocks[0u64].duration_minutes == .Some(90u64)
+    assert d2.footnotes().len() == 1u64
+    assert d2.footnotes()[0u64].label == "ref1"
+    assert d2.links().len() == 2u64
+    assert d2.preamble_blocks.len() == d1.preamble_blocks.len()
+
+    // Ensure JSON is valid on both d1 and d2
+    let _j1: std.json.Value = std.json.decode<std.json.Value>(d1.to_json())?
+    let _j2: std.json.Value = std.json.decode<std.json.Value>(d2.to_json())?
+}
+
+test "LaTeX fragment kinds, affiliated keyword + CLOCK rule, and anonymous/empty SRC blocks" {
+    // All 5 LaTeX fragment forms
+    let ldoc: Document = parse("Inline $$x+1$$, display $$$$E=mc^2$$$$, paren \\(a+b\\), bracket \\[c+d\\], cmd \\foo{bar}.")
+    let saw_inline_dollar: bool = false
+    let saw_display_dollar: bool = false
+    let saw_paren: bool = false
+    let saw_bracket: bool = false
+    let saw_cmd: bool = false
+    for inl in ldoc.inlines {
+        if inl is .LatexFragment { kind, content, .. } {
+            match kind {
+                .InlineDollar => {
+                    assert content == "x+1"
+                    saw_inline_dollar = true
+                },
+                .DisplayDollar => {
+                    assert content == "E=mc^2"
+                    saw_display_dollar = true
+                },
+                .InlineParen => {
+                    assert content == "a+b"
+                    saw_paren = true
+                },
+                .DisplayBracket => {
+                    assert content == "c+d"
+                    saw_bracket = true
+                },
+                .Command => {
+                    assert content == "bar"
+                    saw_cmd = true
+                },
+            }
+        }
+    }
+    assert saw_inline_dollar
+    assert saw_display_dollar
+    assert saw_paren
+    assert saw_bracket
+    assert saw_cmd
+
+    // Affiliated keyword + CLOCK falls back to Paragraph (upstream element.rs test)
+    let cdoc: Document = parse("#+CAPTION: not a clock\nCLOCK: [2003-09-16 Tue 09:39]")
+    assert cdoc.preamble_blocks.len() == 1u64
+    assert cdoc.blocks[cdoc.preamble_blocks[0u64]] is .Paragraph { .. }
+
+    // SRC block with no language (parameters only, and completely bare)
+    let sdoc: Document = parse("#+BEGIN_SRC\nhello\n#+END_SRC\n\n#+BEGIN_SRC :tangle yes\nworld\n#+END_SRC\n")
+    let cbs: Vec<CodeBlockInfo> = sdoc.code_blocks()
+    assert cbs.len() == 2u64
+    assert cbs[0u64].language == .None
+    assert cbs[0u64].content == "hello"
+    assert cbs[1u64].language == .None
+    assert cbs[1u64].parameters == .Some(":tangle yes")
+    assert cbs[1u64].content == "world"
+    assert sdoc.to_html().contains("<pre><code>hello</code></pre>")
+}

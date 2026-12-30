@@ -1,0 +1,719 @@
+/// Canonical Org-mode serializer (`to_org`) with comma-escaping for lossless structural roundtrips.
+namespace orgize
+
+/// Reconstructs a canonical Org-mode document string from `doc`.
+pub fn to_org(doc: Document) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    let first_section: bool = true
+
+    // File-level `:PROPERTIES:` drawer
+    if !doc.file_properties.is_empty() {
+        write_property_drawer(doc.file_properties.view_of(), mut b)
+        first_section = false
+    }
+
+    // Preamble blocks
+    if !doc.preamble_blocks.is_empty() {
+        if !first_section {
+            b.push_byte('\n')
+        }
+        write_blocks_org(doc, doc.preamble_blocks.view_of(), mut b, 0u64, 0u64)
+        first_section = false
+    }
+
+    // Top-level headlines and nested subtrees
+    for hid in doc.top_headlines {
+        if !first_section {
+            b.push_byte('\n')
+        }
+        write_headline_org(doc, hid, mut b, 0u64)
+        first_section = false
+    }
+
+    b.finish()
+}
+
+/// Convenience method `Document.to_org(doc)`.
+pub fn Document.to_org(doc: Document) -> str {
+    to_org(doc)
+}
+
+/// Writes `n` spaces into `b`.
+priv fn push_indent(mut b: std.text.Builder, n: u64) {
+    for _ in 0u64..n {
+        b.push_byte(' ')
+    }
+}
+
+/// Writes a `:PROPERTIES: ... :END:` drawer.
+priv fn write_property_drawer(props: [Property], mut b: std.text.Builder) {
+    b.push_str(":PROPERTIES:\n")
+    for p in props {
+        b.push_byte(':')
+        b.push_str(p.key)
+        if p.append {
+            b.push_byte('+')
+        }
+        b.push_byte(':')
+        if !p.value.is_empty() {
+            b.push_byte(' ')
+            b.push_str(p.value)
+        }
+        b.push_byte('\n')
+    }
+    b.push_str(":END:\n")
+}
+
+/// Writes affiliated keywords immediately above a block element.
+priv fn write_affiliated_keywords(kws: [AffiliatedKeyword], mut b: std.text.Builder, indent: u64) {
+    for kw in kws {
+        push_indent(mut b, indent)
+        b.push_str("#+")
+        b.push_str(kw.key)
+        if kw.optional is .Some(opt_v) {
+            b.push_byte('[')
+            b.push_str(opt_v)
+            b.push_byte(']')
+        }
+        b.push_byte(':')
+        if !kw.value.is_empty() {
+            b.push_byte(' ')
+            b.push_str(kw.value)
+        }
+        b.push_byte('\n')
+    }
+}
+
+/// Writes a headline and all its nested descendants.
+priv fn write_headline_org(doc: Document, hid: u64, mut b: std.text.Builder, depth: u64) {
+    if depth > MAX_DEPTH || hid >= doc.headlines.len() {
+        return
+    }
+    let h: view Headline = doc.headlines[hid]
+    for _ in 0u64..h.level {
+        b.push_byte('*')
+    }
+    b.push_byte(' ')
+
+    if h.todo_keyword is .Some(kw) {
+        b.push_str(kw)
+        b.push_byte(' ')
+    }
+    if h.priority is .Some(pr) {
+        b.push_str("[#")
+        b.push_str(pr)
+        b.push_str("] ")
+    }
+    if h.commented {
+        b.push_str("COMMENT")
+        if !h.title.is_empty() {
+            b.push_byte(' ')
+        }
+    }
+    write_inlines_org(doc, h.title.view_of(), mut b, 0u64)
+
+    if !h.tags.is_empty() {
+        b.push_str(" :")
+        for t in h.tags {
+            b.push_str(t)
+            b.push_byte(':')
+        }
+    }
+    b.push_byte('\n')
+
+    if h.planning is .Some(pl) {
+        let wrote_any: bool = false
+        if pl.closed is .Some(ts) {
+            b.push_str("CLOSED: ")
+            b.push_str(ts.to_org())
+            wrote_any = true
+        }
+        if pl.deadline is .Some(ts) {
+            if wrote_any {
+                b.push_byte(' ')
+            }
+            b.push_str("DEADLINE: ")
+            b.push_str(ts.to_org())
+            wrote_any = true
+        }
+        if pl.scheduled is .Some(ts) {
+            if wrote_any {
+                b.push_byte(' ')
+            }
+            b.push_str("SCHEDULED: ")
+            b.push_str(ts.to_org())
+            wrote_any = true
+        }
+        if wrote_any {
+            b.push_byte('\n')
+        }
+    }
+
+    if !h.properties.is_empty() {
+        write_property_drawer(h.properties.view_of(), mut b)
+    }
+
+    if !h.section_blocks.is_empty() {
+        write_blocks_org(doc, h.section_blocks.view_of(), mut b, 0u64, depth + 1u64)
+    }
+
+    for child_id in h.children {
+        b.push_byte('\n')
+        write_headline_org(doc, child_id, mut b, depth + 1u64)
+    }
+}
+
+/// Comma-escapes Org block body text (`*`, `#+`, `,*`, `,#+`) for safe `SRC`/`EXAMPLE`/`EXPORT` roundtrip.
+priv fn write_escaped_block_content(content: str, mut b: std.text.Builder) {
+    if content.is_empty() {
+        return
+    }
+    let lines: Vec<LineSpan> = split_line_spans(content)
+    for ls in lines {
+        let ln: view str = line_text(content, ls)
+        let ind: u64 = count_indent(ln)
+        let n: u64 = ln.len()
+        let needs_comma: bool = false
+        if ind < n {
+            let j: u64 = ind
+            while j < n && ln.byte(j) == ',' {
+                j += 1u64
+            }
+            if (j < n && ln.byte(j) == '*')
+                || (j + 1u64 < n && ln.byte(j) == '#' && ln.byte(j + 1u64) == '+')
+            {
+                needs_comma = true
+            }
+        }
+        if needs_comma {
+            if ind > 0u64 {
+                b.push_str(ln[0u64..ind])
+            }
+            b.push_byte(',')
+            b.push_str(ln[ind..n])
+        } else {
+            b.push_str(ln)
+        }
+        b.push_byte('\n')
+    }
+}
+
+/// Writes a sequence of blocks separated by blank lines.
+priv fn write_blocks_org(
+    doc: Document,
+    ids: [u64],
+    mut b: std.text.Builder,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    let n: u64 = ids.len()
+    for idx in 0u64..n {
+        let bid: u64 = ids[idx]
+        if bid >= doc.blocks.len() {
+            continue
+        }
+        if idx > 0u64 {
+            // Keep consecutive keywords or consecutive clocks compact without extra blank line
+            let prev_bid: u64 = ids[idx - 1u64]
+            let compact: bool = (doc.blocks[prev_bid] is .Keyword(_) && doc.blocks[bid] is .Keyword(_))
+                || (doc.blocks[prev_bid] is .Clock(_) && doc.blocks[bid] is .Clock(_))
+            if !compact {
+                b.push_byte('\n')
+            }
+        }
+        write_block_org(doc, bid, mut b, indent, depth)
+    }
+}
+
+/// Writes a single block element in canonical Org-mode syntax.
+priv fn write_block_org(
+    doc: Document,
+    bid: u64,
+    mut b: std.text.Builder,
+    indent: u64,
+    depth: u64,
+) {
+    match doc.blocks[bid] {
+        .Paragraph { inlines, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            write_inlines_org(doc, inlines.view_of(), mut b, 0u64)
+            b.push_byte('\n')
+        },
+        .SourceBlock { language, switches, parameters, content, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+BEGIN_SRC")
+            if language is .Some(lang) {
+                b.push_byte(' ')
+                b.push_str(lang)
+            }
+            if switches is .Some(sw) {
+                b.push_byte(' ')
+                b.push_str(sw)
+            }
+            if parameters is .Some(pm) {
+                b.push_byte(' ')
+                b.push_str(pm)
+            }
+            b.push_byte('\n')
+            write_escaped_block_content(content, mut b)
+            push_indent(mut b, indent)
+            b.push_str("#+END_SRC\n")
+        },
+        .QuoteBlock { blocks, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+BEGIN_QUOTE\n")
+            write_blocks_org(doc, blocks.view_of(), mut b, indent, depth + 1u64)
+            push_indent(mut b, indent)
+            b.push_str("#+END_QUOTE\n")
+        },
+        .VerseBlock { inlines, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+BEGIN_VERSE\n")
+            write_inlines_org(doc, inlines.view_of(), mut b, 0u64)
+            b.push_byte('\n')
+            push_indent(mut b, indent)
+            b.push_str("#+END_VERSE\n")
+        },
+        .CenterBlock { blocks, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+BEGIN_CENTER\n")
+            write_blocks_org(doc, blocks.view_of(), mut b, indent, depth + 1u64)
+            push_indent(mut b, indent)
+            b.push_str("#+END_CENTER\n")
+        },
+        .ExampleBlock { content, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+BEGIN_EXAMPLE\n")
+            write_escaped_block_content(content, mut b)
+            push_indent(mut b, indent)
+            b.push_str("#+END_EXAMPLE\n")
+        },
+        .CommentBlock { content, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+BEGIN_COMMENT\n")
+            if !content.is_empty() {
+                b.push_str(content)
+                b.push_byte('\n')
+            }
+            push_indent(mut b, indent)
+            b.push_str("#+END_COMMENT\n")
+        },
+        .ExportBlock { backend, content, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+BEGIN_EXPORT")
+            if !backend.is_empty() {
+                b.push_byte(' ')
+                b.push_str(backend)
+            }
+            b.push_byte('\n')
+            write_escaped_block_content(content, mut b)
+            push_indent(mut b, indent)
+            b.push_str("#+END_EXPORT\n")
+        },
+        .SpecialBlock { name, parameters, blocks, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+BEGIN_")
+            b.push_str(name)
+            if parameters is .Some(pm) {
+                b.push_byte(' ')
+                b.push_str(pm)
+            }
+            b.push_byte('\n')
+            write_blocks_org(doc, blocks.view_of(), mut b, indent, depth + 1u64)
+            push_indent(mut b, indent)
+            b.push_str("#+END_")
+            b.push_str(name)
+            b.push_byte('\n')
+        },
+        .DynamicBlock { name, arguments, content, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+BEGIN: ")
+            b.push_str(name)
+            if arguments is .Some(args) {
+                b.push_byte(' ')
+                b.push_str(args)
+            }
+            b.push_byte('\n')
+            if !content.is_empty() {
+                b.push_str(content)
+                b.push_byte('\n')
+            }
+            push_indent(mut b, indent)
+            b.push_str("#+END:\n")
+        },
+        .Table { rows, formulas, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            for rid in rows {
+                if rid >= doc.table_rows.len() {
+                    continue
+                }
+                push_indent(mut b, indent)
+                match doc.table_rows[rid] {
+                    .Rule => b.push_str("|---|\n"),
+                    .Standard { cells } => {
+                        if cells.is_empty() {
+                            b.push_str("|\n")
+                        } else {
+                            for cell in cells {
+                                b.push_str("| ")
+                                write_inlines_org(doc, cell.inlines.view_of(), mut b, 0u64)
+                                b.push_byte(' ')
+                            }
+                            b.push_str("|\n")
+                        }
+                    },
+                }
+            }
+            for fm in formulas {
+                push_indent(mut b, indent)
+                b.push_str("#+TBLFM: ")
+                b.push_str(fm)
+                b.push_byte('\n')
+            }
+        },
+        .TableEl { raw, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            b.push_str(raw)
+            b.push_byte('\n')
+        },
+        .List { items, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            for iid in items {
+                if iid >= doc.list_items.len() {
+                    continue
+                }
+                write_list_item_org(doc, iid, mut b, indent, depth)
+            }
+        },
+        .Rule { .. } => {
+            push_indent(mut b, indent)
+            b.push_str("-----\n")
+        },
+        .FixedWidth { content, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            if content.is_empty() {
+                push_indent(mut b, indent)
+                b.push_str(":\n")
+            } else {
+                let ls_list: Vec<LineSpan> = split_line_spans(content)
+                for ls in ls_list {
+                    push_indent(mut b, indent)
+                    let ln: view str = line_text(content, ls)
+                    if ln.is_empty() {
+                        b.push_str(":\n")
+                    } else {
+                        b.push_str(": ")
+                        b.push_str(ln)
+                        b.push_byte('\n')
+                    }
+                }
+            }
+        },
+        .Comment { content, .. } => {
+            if content.is_empty() {
+                push_indent(mut b, indent)
+                b.push_str("#\n")
+            } else {
+                let ls_list: Vec<LineSpan> = split_line_spans(content)
+                for ls in ls_list {
+                    push_indent(mut b, indent)
+                    let ln: view str = line_text(content, ls)
+                    if ln.is_empty() {
+                        b.push_str("#\n")
+                    } else {
+                        b.push_str("# ")
+                        b.push_str(ln)
+                        b.push_byte('\n')
+                    }
+                }
+            }
+        },
+        .FootnoteDef { label, inlines, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            b.push_str("[fn:")
+            b.push_str(label)
+            b.push_byte(']')
+            if !inlines.is_empty() {
+                b.push_byte(' ')
+                write_inlines_org(doc, inlines.view_of(), mut b, 0u64)
+            }
+            b.push_byte('\n')
+        },
+        .LatexEnvironment { raw, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            b.push_str(raw)
+            b.push_byte('\n')
+        },
+        .Drawer { name, blocks, .. } => {
+            push_indent(mut b, indent)
+            b.push_byte(':')
+            b.push_str(name)
+            b.push_str(":\n")
+            write_blocks_org(doc, blocks.view_of(), mut b, indent, depth + 1u64)
+            push_indent(mut b, indent)
+            b.push_str(":END:\n")
+        },
+        .PropertyDrawer { properties, .. } => {
+            write_property_drawer(properties.view_of(), mut b)
+        },
+        .Clock(clk) => {
+            push_indent(mut b, indent)
+            b.push_str("CLOCK: ")
+            b.push_str(clk.timestamp.to_org())
+            if clk.duration is .Some(dur) {
+                b.push_str(" => ")
+                b.push_str(dur)
+            }
+            b.push_byte('\n')
+        },
+        .Keyword(kw) => {
+            push_indent(mut b, indent)
+            b.push_str("#+")
+            b.push_str(kw.key)
+            if kw.optional is .Some(opt_v) {
+                b.push_byte('[')
+                b.push_str(opt_v)
+                b.push_byte(']')
+            }
+            b.push_byte(':')
+            if !kw.value.is_empty() {
+                b.push_byte(' ')
+                b.push_str(kw.value)
+            }
+            b.push_byte('\n')
+        },
+        .BabelCall { value, affiliated, .. } => {
+            write_affiliated_keywords(affiliated.view_of(), mut b, indent)
+            push_indent(mut b, indent)
+            b.push_str("#+CALL: ")
+            b.push_str(value)
+            b.push_byte('\n')
+        },
+    }
+}
+
+/// Writes a single list item and its nested child blocks.
+priv fn write_list_item_org(
+    doc: Document,
+    iid: u64,
+    mut b: std.text.Builder,
+    indent: u64,
+    depth: u64,
+) {
+    let item: view ListItem = doc.list_items[iid]
+    let effective_indent: u64 = if item.indent > indent { item.indent } else { indent }
+    // Ensure `*` bullet is always indented by at least 2 spaces so it never parses as a headline
+    let safe_indent: u64 = if effective_indent == 0u64 && item.bullet == "*" { 2u64 } else { effective_indent }
+    push_indent(mut b, safe_indent)
+    b.push_str(item.bullet)
+    b.push_byte(' ')
+
+    if item.counter is .Some(c) {
+        b.push_str("[@")
+        b.push_str(c)
+        b.push_str("] ")
+    }
+    match item.checkbox {
+        .Some(.Unchecked) => b.push_str("[ ] "),
+        .Some(.Checked) => b.push_str("[X] "),
+        .Some(.Partial) => b.push_str("[-] "),
+        .None => {},
+    }
+    if item.has_tag {
+        write_inlines_org(doc, item.tag.view_of(), mut b, 0u64)
+        b.push_str(" :: ")
+    }
+
+    let n_blocks: u64 = item.blocks.len()
+    if n_blocks == 0u64 {
+        b.push_byte('\n')
+        return
+    }
+
+    // Inline the first paragraph on the bullet line if it has no affiliated keywords
+    let start_idx: u64 = 0u64
+    let first_bid: u64 = item.blocks[0u64]
+    if first_bid < doc.blocks.len() {
+        if doc.blocks[first_bid] is .Paragraph { inlines, affiliated, .. } {
+            if affiliated.is_empty() {
+                write_inlines_org(doc, inlines.view_of(), mut b, 0u64)
+                b.push_byte('\n')
+                start_idx = 1u64
+            }
+        }
+    }
+    if start_idx == 0u64 {
+        b.push_byte('\n')
+    }
+
+    let child_indent: u64 = safe_indent + 2u64
+    for idx in start_idx..n_blocks {
+        let sub_bid: u64 = item.blocks[idx]
+        if sub_bid < doc.blocks.len() {
+            write_block_org(doc, sub_bid, mut b, child_indent, depth + 1u64)
+        }
+    }
+}
+
+/// Writes inline objects in canonical Org-mode syntax.
+priv fn write_inlines_org(doc: Document, ids: [u64], mut b: std.text.Builder, depth: u64) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    for id in ids {
+        if id >= doc.inlines.len() {
+            continue
+        }
+        match doc.inlines[id] {
+            .Text(s) => b.push_str(s),
+            .Bold { children } => {
+                b.push_byte('*')
+                write_inlines_org(doc, children.view_of(), mut b, depth + 1u64)
+                b.push_byte('*')
+            },
+            .Italic { children } => {
+                b.push_byte('/')
+                write_inlines_org(doc, children.view_of(), mut b, depth + 1u64)
+                b.push_byte('/')
+            },
+            .Underline { children } => {
+                b.push_byte('_')
+                write_inlines_org(doc, children.view_of(), mut b, depth + 1u64)
+                b.push_byte('_')
+            },
+            .Strike { children } => {
+                b.push_byte('+')
+                write_inlines_org(doc, children.view_of(), mut b, depth + 1u64)
+                b.push_byte('+')
+            },
+            .Code(s) => {
+                b.push_byte('~')
+                b.push_str(s)
+                b.push_byte('~')
+            },
+            .Verbatim(s) => {
+                b.push_byte('=')
+                b.push_str(s)
+                b.push_byte('=')
+            },
+            .Link { target, kind, description, has_description, .. } => {
+                if kind is .Angle {
+                    b.push_byte('<')
+                    b.push_str(target)
+                    b.push_byte('>')
+                } else {
+                    b.push_str("[[")
+                    b.push_str(target)
+                    if has_description {
+                        b.push_str("][")
+                        write_inlines_org(doc, description.view_of(), mut b, depth + 1u64)
+                    }
+                    b.push_str("]]")
+                }
+            },
+            .FootnoteRef { label, definition, has_definition } => {
+                b.push_str("[fn:")
+                b.push_str(label)
+                if has_definition {
+                    b.push_byte(':')
+                    write_inlines_org(doc, definition.view_of(), mut b, depth + 1u64)
+                }
+                b.push_byte(']')
+            },
+            .LatexFragment { raw, .. } => b.push_str(raw),
+            .Entity { raw, .. } => b.push_str(raw),
+            .Subscript { children, braced } => {
+                b.push_byte('_')
+                if braced {
+                    b.push_byte('{')
+                    write_inlines_org(doc, children.view_of(), mut b, depth + 1u64)
+                    b.push_byte('}')
+                } else {
+                    write_inlines_org(doc, children.view_of(), mut b, depth + 1u64)
+                }
+            },
+            .Superscript { children, braced } => {
+                b.push_byte('^')
+                if braced {
+                    b.push_byte('{')
+                    write_inlines_org(doc, children.view_of(), mut b, depth + 1u64)
+                    b.push_byte('}')
+                } else {
+                    write_inlines_org(doc, children.view_of(), mut b, depth + 1u64)
+                }
+            },
+            .LineBreak => b.push_str("\\\\\n"),
+            .Cookie { raw, .. } => b.push_str(raw),
+            .Timestamp(ts) => b.push_str(ts.to_org()),
+            .Macro { name, raw_args, .. } => {
+                b.push_str("{{{")
+                b.push_str(name)
+                if raw_args is .Some(a) {
+                    b.push_byte('(')
+                    b.push_str(a)
+                    b.push_byte(')')
+                }
+                b.push_str("}}}")
+            },
+            .Target(t) => {
+                b.push_str("<<")
+                b.push_str(t)
+                b.push_str(">>")
+            },
+            .RadioTarget { children } => {
+                b.push_str("<<<")
+                write_inlines_org(doc, children.view_of(), mut b, depth + 1u64)
+                b.push_str(">>>")
+            },
+            .Snippet { backend, value } => {
+                b.push_str("@@")
+                b.push_str(backend)
+                b.push_byte(':')
+                b.push_str(value)
+                b.push_str("@@")
+            },
+            .InlineSrc { language, options, body } => {
+                b.push_str("src_")
+                b.push_str(language)
+                if options is .Some(o) {
+                    b.push_byte('[')
+                    b.push_str(o)
+                    b.push_byte(']')
+                }
+                b.push_byte('{')
+                b.push_str(body)
+                b.push_byte('}')
+            },
+            .InlineCall { name, inside_header, arguments, end_header } => {
+                b.push_str("call_")
+                b.push_str(name)
+                if inside_header is .Some(h1) {
+                    b.push_byte('[')
+                    b.push_str(h1)
+                    b.push_byte(']')
+                }
+                b.push_byte('(')
+                b.push_str(arguments)
+                b.push_byte(')')
+                if end_header is .Some(h2) {
+                    b.push_byte('[')
+                    b.push_str(h2)
+                    b.push_byte(']')
+                }
+            },
+        }
+    }
+}

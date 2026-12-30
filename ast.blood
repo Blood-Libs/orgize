@@ -1,0 +1,873 @@
+/// Flat-arena Org-mode AST (`Document`, `Headline`, `Block`, `Inline`, `ListItem`, `TableRow`) and query API.
+namespace orgize
+
+/// Byte-offset span `[start, end)` within the original source document.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Headline TODO state category.
+@derive(Copy, Eq, Show)
+pub enum TodoType {
+    /// Active (unfinished) TODO state.
+    Todo,
+    /// Completed DONE state.
+    Done,
+}
+
+/// A single `:KEY: value` (or `:KEY+: value`) entry inside a `:PROPERTIES:` drawer.
+@derive(Eq, Show)
+pub struct Property {
+    pub key: str,
+    pub value: str,
+    pub append: bool,
+}
+
+/// Affiliated keyword attached immediately above an element (`#+NAME:`, `#+CAPTION[opt]:`, `#+ATTR_HTML:`, etc.).
+@derive(Eq, Show)
+pub struct AffiliatedKeyword {
+    pub key: str,
+    pub optional: Option<str>,
+    pub value: str,
+}
+
+/// Standalone keyword line (`#+TITLE:`, `#+AUTHOR:`, `#+DATE:`, `#+OPTIONS:`, `#+TODO:`, `#+FILETAGS:`, etc.).
+@derive(Eq, Show)
+pub struct KeywordEntry {
+    pub key: str,
+    pub optional: Option<str>,
+    pub value: str,
+    pub span: Span,
+}
+
+/// Checkbox state inside a list item (`[ ]`, `[X]`, `[-]`).
+@derive(Copy, Eq, Show)
+pub enum Checkbox {
+    /// `[ ]` — unchecked.
+    Unchecked,
+    /// `[X]` — checked.
+    Checked,
+    /// `[-]` — partially checked / intermediate.
+    Partial,
+}
+
+/// List flavor determined by its items (`-`/`+`/`*`, `1.`/`1)`, or `- term :: desc`).
+@derive(Copy, Eq, Show)
+pub enum ListKind {
+    Unordered,
+    Ordered,
+    Descriptive,
+}
+
+/// Detected protocol / target category for an Org-mode link.
+@derive(Eq, Show)
+pub enum LinkProtocol {
+    Http,
+    Https,
+    File,
+    Id,
+    CustomId,
+    Mailto,
+    Internal,
+    Other(str),
+}
+
+/// Syntactic form of an Org-mode link.
+@derive(Copy, Eq, Show)
+pub enum LinkKind {
+    /// Bracket link `[[target]]` or `[[target][description]]`.
+    Bracket,
+    /// Angle link `<https://example.com>`.
+    Angle,
+}
+
+/// Syntactic form of an inline LaTeX fragment.
+@derive(Copy, Eq, Show)
+pub enum LatexFragmentKind {
+    /// `$...$` inline math.
+    InlineDollar,
+    /// `$$...$$` display math.
+    DisplayDollar,
+    /// `\(...\)` inline math.
+    InlineParen,
+    /// `\[...\]` display math.
+    DisplayBracket,
+    /// `\cmd{...}` or `\cmd[...]` LaTeX command fragment.
+    Command,
+}
+
+/// Statistics cookie kind (`[done/total]` or `[percent%]`).
+@derive(Copy, Eq, Show)
+pub enum CookieKind {
+    Fraction { done: Option<u64>, total: Option<u64> },
+    Percent { value: Option<u64> },
+}
+
+/// Flat-arena inline object node (`Document.inlines[id]`).
+@derive(Eq, Show)
+pub enum Inline {
+    Text(str),
+    Bold { children: Vec<u64> },
+    Italic { children: Vec<u64> },
+    Underline { children: Vec<u64> },
+    Strike { children: Vec<u64> },
+    Code(str),
+    Verbatim(str),
+    Link {
+        target: str,
+        protocol: LinkProtocol,
+        kind: LinkKind,
+        description: Vec<u64>,
+        has_description: bool,
+    },
+    FootnoteRef {
+        label: str,
+        definition: Vec<u64>,
+        has_definition: bool,
+    },
+    LatexFragment {
+        kind: LatexFragmentKind,
+        content: str,
+        raw: str,
+    },
+    Entity {
+        name: str,
+        html: str,
+        utf8: str,
+        latex: str,
+        raw: str,
+    },
+    Subscript {
+        children: Vec<u64>,
+        braced: bool,
+    },
+    Superscript {
+        children: Vec<u64>,
+        braced: bool,
+    },
+    LineBreak,
+    Cookie {
+        kind: CookieKind,
+        raw: str,
+    },
+    Timestamp(Timestamp),
+    Macro {
+        name: str,
+        args: Vec<str>,
+        raw_args: Option<str>,
+    },
+    Target(str),
+    RadioTarget {
+        children: Vec<u64>,
+    },
+    Snippet {
+        backend: str,
+        value: str,
+    },
+    InlineSrc {
+        language: str,
+        options: Option<str>,
+        body: str,
+    },
+    InlineCall {
+        name: str,
+        inside_header: Option<str>,
+        arguments: str,
+        end_header: Option<str>,
+    },
+}
+
+/// Single cell inside an Org pipe table standard row.
+@derive(Eq, Show)
+pub struct TableCell {
+    pub inlines: Vec<u64>,
+    pub raw: str,
+}
+
+/// Row inside an Org pipe table (`Document.table_rows[id]`).
+@derive(Eq, Show)
+pub enum TableRow {
+    Standard { cells: Vec<TableCell> },
+    Rule,
+}
+
+/// Single item inside an Org list (`Document.list_items[id]`).
+@derive(Eq, Show)
+pub struct ListItem {
+    pub indent: u64,
+    pub bullet: str,
+    pub counter: Option<str>,
+    pub checkbox: Option<Checkbox>,
+    pub tag: Vec<u64>,
+    pub has_tag: bool,
+    pub blocks: Vec<u64>,
+}
+
+/// Flat-arena block element node (`Document.blocks[id]`).
+@derive(Eq, Show)
+pub enum Block {
+    Paragraph {
+        inlines: Vec<u64>,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    SourceBlock {
+        language: Option<str>,
+        switches: Option<str>,
+        parameters: Option<str>,
+        content: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    QuoteBlock {
+        blocks: Vec<u64>,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    VerseBlock {
+        inlines: Vec<u64>,
+        raw: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    CenterBlock {
+        blocks: Vec<u64>,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    ExampleBlock {
+        content: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    CommentBlock {
+        content: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    ExportBlock {
+        backend: str,
+        content: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    SpecialBlock {
+        name: str,
+        parameters: Option<str>,
+        blocks: Vec<u64>,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    DynamicBlock {
+        name: str,
+        arguments: Option<str>,
+        content: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    Table {
+        rows: Vec<u64>,
+        formulas: Vec<str>,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    TableEl {
+        raw: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    List {
+        kind: ListKind,
+        items: Vec<u64>,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    Rule {
+        span: Span,
+    },
+    FixedWidth {
+        content: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    Comment {
+        content: str,
+        span: Span,
+    },
+    FootnoteDef {
+        label: str,
+        inlines: Vec<u64>,
+        raw: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    LatexEnvironment {
+        name: str,
+        content: str,
+        raw: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+    Drawer {
+        name: str,
+        blocks: Vec<u64>,
+        span: Span,
+    },
+    PropertyDrawer {
+        properties: Vec<Property>,
+        span: Span,
+    },
+    Clock(Clock),
+    Keyword(KeywordEntry),
+    BabelCall {
+        value: str,
+        affiliated: Vec<AffiliatedKeyword>,
+        span: Span,
+    },
+}
+
+/// Org-mode headline node (`Document.headlines[id]`).
+@derive(Eq, Show)
+pub struct Headline {
+    pub id: u64,
+    pub level: u64,
+    pub parent: Option<u64>,
+    pub todo_keyword: Option<str>,
+    pub todo_type: Option<TodoType>,
+    pub priority: Option<str>,
+    pub commented: bool,
+    pub title: Vec<u64>,
+    pub title_raw: str,
+    pub tags: Vec<str>,
+    pub planning: Option<Planning>,
+    pub properties: Vec<Property>,
+    pub clocks: Vec<Clock>,
+    pub section_blocks: Vec<u64>,
+    pub children: Vec<u64>,
+    pub span: Span,
+}
+
+/// Query result describing a Babel source block (`Document.code_blocks()`).
+@derive(Eq, Show)
+pub struct CodeBlockInfo {
+    pub block_id: u64,
+    pub language: Option<str>,
+    pub switches: Option<str>,
+    pub parameters: Option<str>,
+    pub content: str,
+    pub affiliated: Vec<AffiliatedKeyword>,
+}
+
+/// Query result describing a parsed link (`Document.links()`).
+@derive(Eq, Show)
+pub struct LinkInfo {
+    pub inline_id: u64,
+    pub target: str,
+    pub protocol: LinkProtocol,
+    pub kind: LinkKind,
+    pub description: str,
+    pub has_description: bool,
+}
+
+/// Query result describing a footnote definition (`Document.footnotes()`).
+@derive(Eq, Show)
+pub struct FootnoteInfo {
+    pub block_id: u64,
+    pub label: str,
+    pub inlines: Vec<u64>,
+    pub raw: str,
+}
+
+/// Flat-arena parsed Org-mode document.
+@derive(Eq, Show)
+pub struct Document {
+    /// Effective parser configuration (including any in-buffer `#+TODO:` / `#+OPTIONS:` updates).
+    pub config: ParseConfig,
+    /// Document-level `:PROPERTIES:` drawer at file start (if any).
+    pub file_properties: Vec<Property>,
+    /// All keywords encountered across the document.
+    pub keywords: Vec<KeywordEntry>,
+    /// Tags declared via `#+FILETAGS:` (inherited by headlines when querying `effective_tags`).
+    pub filetags: Vec<str>,
+    /// Flat arena of all block elements.
+    pub blocks: Vec<Block>,
+    /// Flat arena of all inline objects.
+    pub inlines: Vec<Inline>,
+    /// Flat arena of all headlines in document pre-order.
+    pub headlines: Vec<Headline>,
+    /// Flat arena of all list items.
+    pub list_items: Vec<ListItem>,
+    /// Flat arena of all pipe table rows.
+    pub table_rows: Vec<TableRow>,
+    /// Block IDs in the zeroth section (before the first headline).
+    pub preamble_blocks: Vec<u64>,
+    /// Headline IDs of top-level headlines.
+    pub top_headlines: Vec<u64>,
+}
+
+/// Creates an empty document arena initialized with `config`.
+pub fn Document.empty(move config: ParseConfig) -> Document {
+    Document {
+        config,
+        file_properties: [],
+        keywords: [],
+        filetags: [],
+        blocks: [],
+        inlines: [],
+        headlines: [],
+        list_items: [],
+        table_rows: [],
+        preamble_blocks: [],
+        top_headlines: [],
+    }
+}
+
+/// Allocates a block in the flat arena and returns its ID.
+pub fn Document.alloc_block(mut doc: Document, move block: Block) -> u64 {
+    let id: u64 = doc.blocks.len()
+    doc.blocks.push(move block)
+    id
+}
+
+/// Allocates an inline node in the flat arena and returns its ID.
+pub fn Document.alloc_inline(mut doc: Document, move node: Inline) -> u64 {
+    let id: u64 = doc.inlines.len()
+    doc.inlines.push(move node)
+    id
+}
+
+/// Allocates a list item in the flat arena and returns its ID.
+pub fn Document.alloc_list_item(mut doc: Document, move item: ListItem) -> u64 {
+    let id: u64 = doc.list_items.len()
+    doc.list_items.push(move item)
+    id
+}
+
+/// Allocates a table row in the flat arena and returns its ID.
+pub fn Document.alloc_table_row(mut doc: Document, move row: TableRow) -> u64 {
+    let id: u64 = doc.table_rows.len()
+    doc.table_rows.push(move row)
+    id
+}
+
+/// Detects the `LinkProtocol` for a link destination `target`.
+pub fn detect_link_protocol(target: str) -> LinkProtocol {
+    let n: u64 = target.len()
+    if n == 0u64 {
+        return .Internal
+    }
+    if target.byte(0u64) == '#' {
+        return .CustomId
+    }
+    // Check `scheme:...` where scheme starts with ASCII alpha and continues with alnum/+/-/.
+    if std.text.is_ascii_alpha(target.byte(0u64)) {
+        let i: u64 = 1u64
+        while i < n {
+            let b: u8 = target.byte(i)
+            if b == ':' {
+                let scheme: view str = target[0u64..i]
+                if std.text.eq_ignore_ascii_case(scheme, "https") {
+                    return .Https
+                } else if std.text.eq_ignore_ascii_case(scheme, "http") {
+                    return .Http
+                } else if std.text.eq_ignore_ascii_case(scheme, "file") {
+                    return .File
+                } else if std.text.eq_ignore_ascii_case(scheme, "id") {
+                    return .Id
+                } else if std.text.eq_ignore_ascii_case(scheme, "mailto") {
+                    return .Mailto
+                } else {
+                    let lower: str = std.text.ascii_lower_str(scheme.to_owned())
+                    return .Other(lower)
+                }
+            }
+            if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' {
+                break
+            }
+            i += 1u64
+        }
+    }
+    .Internal
+}
+
+/// Returns `true` if `target` ends with a standard Org image file extension (case-insensitive).
+pub fn is_image_target(target: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(target)
+    lower.ends_with(".png")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".tiff")
+        || lower.ends_with(".tif")
+        || lower.ends_with(".xbm")
+        || lower.ends_with(".xpm")
+        || lower.ends_with(".pbm")
+        || lower.ends_with(".pgm")
+        || lower.ends_with(".ppm")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".avif")
+        || lower.ends_with(".svg")
+}
+
+/// Returns `true` if the headline is an active TODO item.
+pub fn Headline.is_todo(h: Headline) -> bool {
+    h.todo_type is .Some(.Todo)
+}
+
+/// Returns `true` if the headline is a completed DONE item.
+pub fn Headline.is_done(h: Headline) -> bool {
+    h.todo_type is .Some(.Done)
+}
+
+/// Returns `true` if the headline has an `ARCHIVE` tag.
+pub fn Headline.is_archived(h: Headline) -> bool {
+    for tag in h.tags {
+        if tag == "ARCHIVE" {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the headline's `SCHEDULED` timestamp, if any.
+pub fn Headline.scheduled(h: Headline) -> Option<Timestamp> {
+    match h.planning {
+        .Some(p) => p.scheduled.clone(),
+        .None => .None,
+    }
+}
+
+/// Returns the headline's `DEADLINE` timestamp, if any.
+pub fn Headline.deadline(h: Headline) -> Option<Timestamp> {
+    match h.planning {
+        .Some(p) => p.deadline.clone(),
+        .None => .None,
+    }
+}
+
+/// Returns the headline's `CLOSED` timestamp, if any.
+pub fn Headline.closed(h: Headline) -> Option<Timestamp> {
+    match h.planning {
+        .Some(p) => p.closed.clone(),
+        .None => .None,
+    }
+}
+
+/// Looks up a property on this headline by key (case-insensitive).
+/// Later entries override earlier entries; `:KEY+:` appends with a space.
+pub fn Headline.property(h: Headline, key: str) -> Option<str> {
+    resolve_property(h.properties.view_of(), key)
+}
+
+/// Resolves a property list with `:KEY+:` concatenation semantics (case-insensitive).
+pub fn resolve_property(props: [Property], key: str) -> Option<str> {
+    let acc: Option<str> = .None
+    for p in props {
+        if std.text.eq_ignore_ascii_case(p.key, key) {
+            if p.append {
+                match acc {
+                    .Some(prev) => {
+                        let joined: str = if prev.is_empty() {
+                            p.value.clone()
+                        } else if p.value.is_empty() {
+                            prev
+                        } else {
+                            "${prev} ${p.value}"
+                        }
+                        acc = .Some(joined)
+                    },
+                    .None => {
+                        acc = .Some(p.value.clone())
+                    },
+                }
+            } else {
+                acc = .Some(p.value.clone())
+            }
+        }
+    }
+    acc
+}
+
+/// Returns the first value matching keyword `key` (case-insensitive), trimmed.
+pub fn Document.keyword(doc: Document, key: str) -> Option<str> {
+    for kw in doc.keywords {
+        if std.text.eq_ignore_ascii_case(kw.key, key) {
+            return .Some(kw.value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns all values matching keyword `key` (case-insensitive).
+pub fn Document.keywords_by(doc: Document, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for kw in doc.keywords {
+        if std.text.eq_ignore_ascii_case(kw.key, key) {
+            out.push(kw.value.clone())
+        }
+    }
+    out
+}
+
+/// Returns the document `#+TITLE:` value, if present.
+pub fn Document.title(doc: Document) -> Option<str> {
+    doc.keyword("TITLE")
+}
+
+/// Returns the document `#+AUTHOR:` value, if present.
+pub fn Document.author(doc: Document) -> Option<str> {
+    doc.keyword("AUTHOR")
+}
+
+/// Returns the document `#+DATE:` value, if present.
+pub fn Document.date(doc: Document) -> Option<str> {
+    doc.keyword("DATE")
+}
+
+/// Returns a zero-copy view of all headlines in document pre-order.
+pub fn Document.headlines(doc: Document) -> [Headline] {
+    doc.headlines.view_of()
+}
+
+/// Returns all headlines that carry any TODO or DONE keyword.
+pub fn Document.todos(doc: Document) -> Vec<Headline> {
+    let out: Vec<Headline> = []
+    for h in doc.headlines {
+        if h.todo_keyword.is_some() {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+/// Returns all active (unfinished) TODO headlines.
+pub fn Document.open_todos(doc: Document) -> Vec<Headline> {
+    let out: Vec<Headline> = []
+    for h in doc.headlines {
+        if h.is_todo() {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+/// Returns all Babel `#+BEGIN_SRC` source blocks in document order.
+pub fn Document.code_blocks(doc: Document) -> Vec<CodeBlockInfo> {
+    let out: Vec<CodeBlockInfo> = []
+    let n: u64 = doc.blocks.len()
+    for id in 0u64..n {
+        if doc.blocks[id] is .SourceBlock { language, switches, parameters, content, affiliated, .. } {
+            out.push(CodeBlockInfo {
+                block_id: id,
+                language: language.clone(),
+                switches: switches.clone(),
+                parameters: parameters.clone(),
+                content: content.clone(),
+                affiliated: affiliated.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Returns all footnote definitions in document order.
+pub fn Document.footnotes(doc: Document) -> Vec<FootnoteInfo> {
+    let out: Vec<FootnoteInfo> = []
+    let n: u64 = doc.blocks.len()
+    for id in 0u64..n {
+        if doc.blocks[id] is .FootnoteDef { label, inlines, raw, .. } {
+            out.push(FootnoteInfo {
+                block_id: id,
+                label: label.clone(),
+                inlines: inlines.clone(),
+                raw: raw.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Renders a list of inline arena IDs into plain text.
+pub fn Document.plain_text(doc: Document, ids: [u64]) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    write_inlines_plain(doc, ids, mut b, 0u64)
+    b.finish()
+}
+
+/// Recursive helper for `Document.plain_text`.
+priv fn write_inlines_plain(doc: Document, ids: [u64], mut b: std.text.Builder, depth: u64) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    for id in ids {
+        if id >= doc.inlines.len() {
+            continue
+        }
+        match doc.inlines[id] {
+            .Text(s) => b.push_str(s),
+            .Bold { children } => write_inlines_plain(doc, children.view_of(), mut b, depth + 1u64),
+            .Italic { children } => write_inlines_plain(doc, children.view_of(), mut b, depth + 1u64),
+            .Underline { children } => write_inlines_plain(doc, children.view_of(), mut b, depth + 1u64),
+            .Strike { children } => write_inlines_plain(doc, children.view_of(), mut b, depth + 1u64),
+            .Code(s) => b.push_str(s),
+            .Verbatim(s) => b.push_str(s),
+            .Link { target, description, has_description, .. } => {
+                if has_description {
+                    write_inlines_plain(doc, description.view_of(), mut b, depth + 1u64)
+                } else {
+                    b.push_str(target)
+                }
+            },
+            .FootnoteRef { label, .. } => {
+                b.push_str("[fn:")
+                b.push_str(label)
+                b.push_byte(']')
+            },
+            .LatexFragment { raw, .. } => b.push_str(raw),
+            .Entity { utf8, .. } => b.push_str(utf8),
+            .Subscript { children, .. } => write_inlines_plain(doc, children.view_of(), mut b, depth + 1u64),
+            .Superscript { children, .. } => write_inlines_plain(doc, children.view_of(), mut b, depth + 1u64),
+            .LineBreak => b.push_byte('\n'),
+            .Cookie { raw, .. } => b.push_str(raw),
+            .Timestamp(ts) => b.push_str(ts.raw),
+            .Macro { name, .. } => {
+                b.push_str("{{{")
+                b.push_str(name)
+                b.push_str("}}}")
+            },
+            .Target(t) => b.push_str(t),
+            .RadioTarget { children } => write_inlines_plain(doc, children.view_of(), mut b, depth + 1u64),
+            .Snippet { .. } => {},
+            .InlineSrc { body, .. } => b.push_str(body),
+            .InlineCall { name, arguments, .. } => {
+                b.push_str("call_")
+                b.push_str(name)
+                b.push_byte('(')
+                b.push_str(arguments)
+                b.push_byte(')')
+            },
+        }
+    }
+}
+
+/// Returns all links (`[[...]]` and `<proto:...>`) across the document.
+pub fn Document.links(doc: Document) -> Vec<LinkInfo> {
+    let out: Vec<LinkInfo> = []
+    let n: u64 = doc.inlines.len()
+    for id in 0u64..n {
+        if doc.inlines[id] is .Link { target, protocol, kind, description, has_description } {
+            let desc_text: str = if has_description {
+                doc.plain_text(description.view_of())
+            } else {
+                ""
+            }
+            out.push(LinkInfo {
+                inline_id: id,
+                target: target.clone(),
+                protocol: protocol.clone(),
+                kind,
+                description: desc_text,
+                has_description,
+            })
+        }
+    }
+    out
+}
+
+/// Returns the effective tags for `headline_id`, optionally inheriting `#+FILETAGS:` and ancestor headline tags.
+pub fn Document.effective_tags(doc: Document, headline_id: u64, inherit: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if headline_id >= doc.headlines.len() {
+        return out
+    }
+    if !inherit {
+        return doc.headlines[headline_id].tags.clone()
+    }
+    // Collect ancestor chain from root down to headline_id
+    let chain: Vec<u64> = []
+    let cur: Option<u64> = .Some(headline_id)
+    let guard: u64 = 0u64
+    while guard < 1024u64 {
+        let .Some(hid) = cur else { break }
+        if hid >= doc.headlines.len() {
+            break
+        }
+        chain.push(hid)
+        cur = doc.headlines[hid].parent
+        guard += 1u64
+    }
+    for ft in doc.filetags {
+        push_unique_tag(mut out, ft.clone())
+    }
+    let idx: u64 = chain.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let hid: u64 = chain[idx]
+        for t in doc.headlines[hid].tags {
+            push_unique_tag(mut out, t.clone())
+        }
+    }
+    out
+}
+
+/// Appends `tag` to `out` if not already present.
+priv fn push_unique_tag(mut out: Vec<str>, move tag: str) {
+    for existing in out {
+        if existing == tag {
+            return
+        }
+    }
+    out.push(move tag)
+}
+
+/// Looks up a property on `headline_id`, optionally walking up parent headlines and file properties.
+pub fn Document.headline_property(doc: Document, headline_id: u64, key: str, inherit: bool) -> Option<str> {
+    if headline_id >= doc.headlines.len() {
+        return .None
+    }
+    if !inherit {
+        return doc.headlines[headline_id].property(key)
+    }
+    let cur: Option<u64> = .Some(headline_id)
+    let guard: u64 = 0u64
+    while guard < 1024u64 {
+        let .Some(hid) = cur else { break }
+        if hid >= doc.headlines.len() {
+            break
+        }
+        if doc.headlines[hid].property(key) is .Some(val) {
+            return .Some(val)
+        }
+        cur = doc.headlines[hid].parent
+        guard += 1u64
+    }
+    resolve_property(doc.file_properties.view_of(), key)
+}
+
+/// Returns `true` if the pipe table represented by `row_ids` has a header group
+/// (at least two standard row groups separated by a horizontal rule row).
+pub fn Document.table_has_header(doc: Document, row_ids: [u64]) -> bool {
+    let seen_first_std: bool = false
+    let seen_rule_after_std: bool = false
+    for rid in row_ids {
+        if rid >= doc.table_rows.len() {
+            continue
+        }
+        match doc.table_rows[rid] {
+            .Rule => {
+                if seen_first_std {
+                    seen_rule_after_std = true
+                }
+            },
+            .Standard { .. } => {
+                if seen_rule_after_std {
+                    return true
+                }
+                seen_first_std = true
+            },
+        }
+    }
+    false
+}

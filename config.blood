@@ -1,0 +1,241 @@
+/// Parser configuration and in-buffer Org-mode settings (`#+TODO:`, `#+SEQ_TODO:`, `#+FILETAGS:`, `#+OPTIONS:`).
+namespace orgize
+
+/// Maximum recursive nesting depth for blocks and inline objects to guard against pathological inputs.
+pub const MAX_DEPTH: u64 = 64u64
+
+/// Controls subscript (`_`) and superscript (`^`) parsing (`org-use-sub-superscripts`).
+@derive(Copy, Eq, Show)
+pub enum UseSubSuperscript {
+    /// Disable subscript and superscript parsing.
+    Nil,
+    /// Enable only when wrapped in braces (`a_{b}`, `x^{2}`).
+    Brace,
+    /// Enable both braced and bare forms (`a_b`, `x^2`, `a_{b}`).
+    True,
+}
+
+/// Configuration controlling Org-mode parsing behavior.
+@derive(Eq, Show)
+pub struct ParseConfig {
+    /// Active (unfinished) TODO state keywords (default: `["TODO"]`).
+    pub todo_keywords: Vec<str>,
+    /// Completed DONE state keywords (default: `["DONE"]`).
+    pub done_keywords: Vec<str>,
+    /// Subscript and superscript parsing policy (default: `.True`).
+    pub use_sub_superscript: UseSubSuperscript,
+    /// Recognized affiliated keywords (uppercase) in addition to `ATTR_*`.
+    pub affiliated_keywords: Vec<str>,
+    /// Whether in-buffer `#+TODO:` / `#+SEQ_TODO:` / `#+TYP_TODO:` directives override TODO keywords (default: `true`).
+    pub honor_in_buffer_settings: bool,
+}
+
+/// Returns the default Org-mode parser configuration.
+pub fn ParseConfig.default() -> ParseConfig {
+    ParseConfig {
+        todo_keywords: ["TODO"],
+        done_keywords: ["DONE"],
+        use_sub_superscript: .True,
+        affiliated_keywords: [
+            "CAPTION",
+            "DATA",
+            "HEADER",
+            "HEADERS",
+            "LABEL",
+            "NAME",
+            "PLOT",
+            "RESNAME",
+            "RESULT",
+            "RESULTS",
+            "SOURCE",
+            "SRCNAME",
+            "TBLNAME",
+        ],
+        honor_in_buffer_settings: true,
+    }
+}
+
+/// Builds a configuration with custom active and completed TODO keywords.
+pub fn ParseConfig.with_todo_keywords(move todo: Vec<str>, move done: Vec<str>) -> ParseConfig {
+    let cfg: ParseConfig = ParseConfig.default()
+    ParseConfig {
+        todo_keywords: move todo,
+        done_keywords: move done,
+        ..move cfg
+    }
+}
+
+/// Returns `true` if `word` is configured as an active TODO keyword.
+pub fn ParseConfig.is_todo_keyword(cfg: ParseConfig, word: str) -> bool {
+    for kw in cfg.todo_keywords {
+        if kw == word {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `word` is configured as a completed DONE keyword.
+pub fn ParseConfig.is_done_keyword(cfg: ParseConfig, word: str) -> bool {
+    for kw in cfg.done_keywords {
+        if kw == word {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `key` is an affiliated keyword (case-insensitive) or starts with `ATTR_`.
+pub fn ParseConfig.is_affiliated_keyword(cfg: ParseConfig, key: str) -> bool {
+    if key.len() >= 5u64 && std.text.eq_ignore_ascii_case(key[0u64..5u64], "ATTR_") {
+        return true
+    }
+    for kw in cfg.affiliated_keywords {
+        if std.text.eq_ignore_ascii_case(kw, key) {
+            return true
+        }
+    }
+    false
+}
+
+/// Strips optional Org fast-selection key/logging suffix from a `#+TODO:` token,
+/// e.g. `"TODO(t)" -> "TODO"`, `"DONE(d!)" -> "DONE"`, `"WAIT(w@/!)" -> "WAIT"`.
+priv fn strip_todo_shortcut(token: str) -> str {
+    let n: u64 = token.len()
+    let i: u64 = 0u64
+    while i < n {
+        if token.byte(i) == '(' {
+            return token[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    token.clone()
+}
+
+/// Pushes `item` into `list` only if it is non-empty and not already present.
+priv fn push_unique_str(mut list: Vec<str>, move item: str) {
+    if item.is_empty() {
+        return
+    }
+    for existing in list {
+        if existing == item {
+            return
+        }
+    }
+    list.push(move item)
+}
+
+/// Parses a single `#+TODO:` / `#+SEQ_TODO:` / `#+TYP_TODO:` value line and merges
+/// active/done keywords into `cfg`. On the first in-buffer directive (`first_directive`),
+/// existing defaults are cleared before adding the declared states.
+pub fn apply_todo_directive(mut cfg: ParseConfig, value: str, first_directive: bool) {
+    let raw_tokens: Vec<str> = []
+    let n: u64 = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (value.byte(i) == ' ' || value.byte(i) == '\t') {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && value.byte(i) != ' ' && value.byte(i) != '\t' && value.byte(i) != '\r' && value.byte(i) != '\n' {
+            i += 1u64
+        }
+        if i > start {
+            raw_tokens.push(value[start..i].clone())
+        }
+    }
+
+    if raw_tokens.is_empty() {
+        return
+    }
+
+    if first_directive {
+        cfg.todo_keywords.clear()
+        cfg.done_keywords.clear()
+    }
+
+    let has_pipe: bool = for tok in raw_tokens {
+        if tok == "|" {
+            break true
+        }
+    } else {
+        false
+    }
+
+    if has_pipe {
+        let after_pipe: bool = false
+        for tok in raw_tokens {
+            if tok == "|" {
+                after_pipe = true
+            } else {
+                let clean: str = strip_todo_shortcut(tok)
+                if after_pipe {
+                    push_unique_str(mut cfg.done_keywords, move clean)
+                } else {
+                    push_unique_str(mut cfg.todo_keywords, move clean)
+                }
+            }
+        }
+    } else {
+        // Emacs Org rule: when no `|` separator is present, the last keyword is DONE
+        // and all preceding keywords are active TODO states.
+        let total: u64 = raw_tokens.len()
+        for idx in 0u64..total {
+            let clean: str = strip_todo_shortcut(raw_tokens[idx])
+            if idx + 1u64 == total {
+                push_unique_str(mut cfg.done_keywords, move clean)
+            } else {
+                push_unique_str(mut cfg.todo_keywords, move clean)
+            }
+        }
+    }
+}
+
+/// Parses a `#+FILETAGS:` value such as `:work:urgent:` or `tag1 tag2` into `out`.
+pub fn parse_filetags_into(value: str, mut out: Vec<str>) {
+    let n: u64 = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (value.byte(i) == ' ' || value.byte(i) == '\t' || value.byte(i) == ':') {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n
+            && value.byte(i) != ' '
+            && value.byte(i) != '\t'
+            && value.byte(i) != ':'
+            && value.byte(i) != '\r'
+            && value.byte(i) != '\n'
+        {
+            i += 1u64
+        }
+        if i > start {
+            push_unique_str(mut out, value[start..i].clone())
+        }
+    }
+}
+
+/// Applies supported `#+OPTIONS:` tokens (such as `^:nil`, `^{}`, `^:{}`, `^:t`) to `cfg`.
+pub fn apply_options_directive(mut cfg: ParseConfig, value: str) {
+    let n: u64 = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (value.byte(i) == ' ' || value.byte(i) == '\t') {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && value.byte(i) != ' ' && value.byte(i) != '\t' && value.byte(i) != '\r' && value.byte(i) != '\n' {
+            i += 1u64
+        }
+        if i > start {
+            let tok: view str = value[start..i]
+            if tok == "^:nil" {
+                cfg.use_sub_superscript = .Nil
+            } else if tok == "^:{}" {
+                cfg.use_sub_superscript = .Brace
+            } else if tok == "^:t" {
+                cfg.use_sub_superscript = .True
+            }
+        }
+    }
+}
