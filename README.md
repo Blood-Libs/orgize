@@ -1,5 +1,9 @@
 # `orgize` (Blood)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/orgize@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) **Emacs Org-mode parser, flat-arena AST, timestamp/planning/clock engine, and HTML5 / Org / JSON exporter**, inspired by [`PoiScript/orgize`](https://github.com/PoiScript/orgize).
 
 - **`caps: []` & `0 unsafe`:** 100% pure, zero external dependencies (only `std`).
@@ -103,6 +107,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `orgize` 0.10.0-alpha.10 using identical fixtures, identical FNV-1a 64-bit output checksums (`6387856028974846088`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 66-orgize Benchmark Workload (Emacs Org-Mode Full Document Parsing & Structural AST Extraction)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.518 ms/call | 2.040 ms/call | **Blood 3.94× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2460 KiB | 2428 KiB | +1% |
+| **Native ELF binary** (stripped release) | 337.2 KiB | 635.6 KiB | -47% |
+| **Release build time** (cold) | 3.5s | 8.1s | 2.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.003 ms/call | 3.413 ms/call | **Blood 3.40× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 238.9 KiB / **82.5 KiB** | 292.2 KiB / 90.4 KiB | -9% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 149.6 KiB / **66.5 KiB** | 221.4 KiB / 81.4 KiB | -18% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0` (1.02s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 3.94× faster natively** (`0.518 ms` vs `2.040 ms`) and **Blood is 3.40× faster in WASM32** (-18% `Oz` gz), with `0 unsafe`, `caps: []`, -47% native ELF, and +1% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
