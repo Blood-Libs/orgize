@@ -1,0 +1,31 @@
+# orgize (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Emacs Org-mode AST parser (headlines, TODO/tags, timestamps, drawers, tables, babel blocks) with HTML and JSON exporters
+
+- Version: v0.1.0
+- Package name: orgize
+- Install: `blood pkg add github:Blood-Libs/orgize@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/orgize
+- Docs: https://blood-libs.github.io/orgize/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.518 ms vs Rust 2.040 ms (3.94x Rust/Blood)
+- WASM32: Blood 1.003 ms vs Rust 3.413 ms
+- Native ELF: Blood 337.2 KiB vs Rust 635.6 KiB (-47%)
+- Peak RSS: Blood 2460 KiB vs Rust 2428 KiB (+1%)
+
+## Modules (10 source files, 8878 LOC, 36 pub fn)
+- `ast.blood` (873 LOC, 3 pub fn, 21 pub types)
+- `block.blood` (1607 LOC, 12 pub fn, 2 pub types)
+- `config.blood` (241 LOC, 3 pub fn, 3 pub types)
+- `entities.blood` (479 LOC, 2 pub fn, 1 pub types)
+- `html.blood` (668 LOC, 3 pub fn, 1 pub types)
+- `inline.blood` (1236 LOC, 1 pub fn, 1 pub types)
+- `json.blood` (797 LOC, 2 pub fn, 0 pub types)
+- `org_writer.blood` (719 LOC, 1 pub fn, 0 pub types)
+- `parser.blood` (456 LOC, 4 pub fn, 0 pub types)
+- `timestamp.blood` (814 LOC, 5 pub fn, 11 pub types)
